@@ -14,7 +14,7 @@ warn()  { echo -e "${YELLOW}[警告]${NC} $1"; }
 error() { echo -e "${RED}[错误]${NC} $1"; }
 
 # ---------- 安装 vsl 快捷命令（大小写不敏感） ----------
-SCRIPT_URL="https://raw.githubusercontent.com/hankepeng/vps-speed-limit/main/bandwidth-limit.sh"
+SCRIPT_URL="https://raw.githubusercontent.com/xiaojuzi70/vps-speed-limit/main/bandwidth-limit.sh"
 CMD_PATH="/root/vps-speed-limit"
 HISTORY_DIR="/root/speedtest_history"
 VERSION="1.0.0"
@@ -173,7 +173,6 @@ show_menu() {
     clear 2>/dev/null
     echo -e "${BOLD}${CYAN}==============================================${NC}"
     echo -e "${BOLD}${CYAN}          服务器带宽限速管理 v${VERSION}${NC}"
-    echo -e " ${CYAN}https://github.com/hankepeng/vps-speed-limit${NC}"
     echo -e "${BOLD}${CYAN}==============================================${NC}"
     echo -e "  网卡：${BOLD}${IFACE}${NC}"
     echo -e "  开机自启：${AUTO}"
