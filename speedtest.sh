@@ -22,7 +22,7 @@ run_speedtest() {
     # 既让用户在终端看到动态进度，又把原始输出记录下来，随后清洗成干净文本保存。
     if command -v script >/dev/null 2>&1; then
         rawfile="$HISTORY_DIR/.raw_${ts}.$$"
-        script -qec "speedtest --accept-license --accept-gdpr" "$rawfile"
+        script -qec "$SPEEDTEST_CMD" "$rawfile"
         # 过滤 script 自带的开始/结束行；去 ANSI；先去掉行尾 CR(CRLF 残留)，
         # 再处理行中间的回车覆盖，保证最终结果不被误删。
         if command -v perl >/dev/null 2>&1; then
@@ -36,7 +36,7 @@ run_speedtest() {
         fi
         rm -f "$rawfile"
     else
-        speedtest --accept-license --accept-gdpr 2>/dev/null | tee -a "$outfile"
+        $SPEEDTEST_CMD 2>/dev/null | tee -a "$outfile"
     fi
 
     if [ "$(wc -l < "$outfile" 2>/dev/null)" -le 1 ]; then
@@ -47,22 +47,38 @@ run_speedtest() {
 }
 
 # ---------- 确保 speedtest 已安装 ----------
+SPEEDTEST_CMD="speedtest --accept-license --accept-gdpr"
 ensure_speedtest() {
-    command -v speedtest >/dev/null 2>&1 && return 0
+    if command -v speedtest >/dev/null 2>&1 && speedtest --version >/dev/null 2>&1; then return 0; fi
+    if command -v speedtest-go >/dev/null 2>&1; then SPEEDTEST_CMD="speedtest-go"; return 0; fi
     info "未检测到 speedtest，尝试自动安装..."
-    # 方式一：apt 安装（Debian/Ubuntu）
+    local arch; arch=$(uname -m)
+    # Alpine 是 musl，Ookla 官方二进制是 glibc 跑不了，改用静态编译的 speedtest-go
+    if command -v apk >/dev/null 2>&1; then
+        local ga
+        case "$arch" in
+            x86_64|amd64) ga="x86_64" ;; aarch64|arm64) ga="arm64" ;;
+            armv7l|armhf) ga="armv7" ;; i386|i686) ga="i386" ;;
+            *) error "不支持的架构：$arch"; return 1 ;;
+        esac
+        info "Alpine 改用 speedtest-go（静态二进制）..."
+        apk add --no-cache curl tar >/dev/null 2>&1
+        if curl -Ls "https://github.com/showwin/speedtest-go/releases/download/v1.8.3/speedtest-go_1.8.3_Linux_${ga}.tar.gz" -o /tmp/speedtest-go.tgz && tar zxf /tmp/speedtest-go.tgz -C /tmp/ speedtest-go 2>/dev/null; then
+            mv -f /tmp/speedtest-go /usr/local/bin/speedtest-go && chmod +x /usr/local/bin/speedtest-go
+        fi
+        rm -f /tmp/speedtest-go.tgz
+        if command -v speedtest-go >/dev/null 2>&1; then SPEEDTEST_CMD="speedtest-go"; return 0; fi
+        error "speedtest-go 下载失败，检查能否访问 github.com"
+        return 1
+    fi
+    # Debian/Ubuntu：apt 安装
     if command -v apt-get >/dev/null 2>&1; then
         curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | bash >/dev/null 2>&1
         apt-get install -y speedtest >/dev/null 2>&1
     fi
-    # 方式二：二进制安装（备用，含 Alpine 等无 apt 的发行版）
+    # 备用：Ookla 官方二进制
     if ! command -v speedtest >/dev/null 2>&1; then
-        # Alpine 是 musl，Ookla 二进制是 glibc 的，要装兼容层
-        if command -v apk >/dev/null 2>&1; then
-            apk add --no-cache gcompat curl tar >/dev/null 2>&1 || apk add --no-cache libc6-compat curl tar >/dev/null 2>&1
-        fi
-        local arch url
-        arch=$(uname -m)
+        local url
         case "$arch" in
             x86_64|amd64)  url="https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz" ;;
             aarch64|arm64) url="https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-aarch64.tgz" ;;
@@ -77,7 +93,7 @@ ensure_speedtest() {
         chmod +x /usr/local/bin/speedtest 2>/dev/null
         rm -f /tmp/speedtest.tgz
     fi
-    command -v speedtest >/dev/null 2>&1
+    command -v speedtest >/dev/null 2>&1 && speedtest --version >/dev/null 2>&1
 }
 
 if ! ensure_speedtest; then
