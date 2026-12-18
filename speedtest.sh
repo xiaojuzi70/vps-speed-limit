@@ -57,6 +57,10 @@ ensure_speedtest() {
     fi
     # 方式二：二进制安装（备用，含 Alpine 等无 apt 的发行版）
     if ! command -v speedtest >/dev/null 2>&1; then
+        # Alpine 是 musl，Ookla 二进制是 glibc 的，要装兼容层
+        if command -v apk >/dev/null 2>&1; then
+            apk add --no-cache gcompat curl tar >/dev/null 2>&1 || apk add --no-cache libc6-compat curl tar >/dev/null 2>&1
+        fi
         local arch url
         arch=$(uname -m)
         case "$arch" in
