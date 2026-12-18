@@ -100,5 +100,10 @@ if ! ensure_speedtest; then
     error "speedtest 安装失败，请手动安装后重试。"
     exit 1
 fi
-run_speedtest || { error "测速失败，请检查网络。"; exit 1; }
+if ! run_speedtest; then
+    warn "speedtest.net 连不上，改用 Cloudflare 测速..."
+    dl=$(curl -s -o /dev/null -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=25000000' --max-time 30)
+    ul=$(head -c 10000000 /dev/zero | curl -s -o /dev/null -w '%{speed_upload}' --data-binary @- 'https://speed.cloudflare.com/__up' --max-time 30)
+    echo "Cloudflare 测速：下载 $(awk "BEGIN{printf \"%.1f\", $dl*8/1000000}") Mbps / 上传 $(awk "BEGIN{printf \"%.1f\", $ul*8/1000000}") Mbps" | tee "$HISTORY_DIR/cloudflare_$(date '+%Y%m%d_%H%M%S').txt"
+fi
 info "测速完成，结果已保存到 $HISTORY_DIR"
