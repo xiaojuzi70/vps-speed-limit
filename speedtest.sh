@@ -39,6 +39,7 @@ run_speedtest() {
         $SPEEDTEST_CMD 2>/dev/null | tee -a "$outfile"
     fi
 
+    if grep -q "Fatal" "$outfile" 2>/dev/null; then rm -f "$outfile"; return 1; fi
     if [ "$(wc -l < "$outfile" 2>/dev/null)" -le 1 ]; then
         rm -f "$outfile"
         return 1
