@@ -1,19 +1,19 @@
 #!/bin/sh
-# 单 IP 下载额度限速 v2.1（Debian + Alpine 通用，纯 nftables，不碰 tc）
+# 单 IP 下载额度限速 v2.2（Debian + Alpine 通用，纯 nftables，不碰 tc）
 #
 # 原理：自动识别默认网卡和本机主 IP，只统计该网卡回程给客户端 IP 的流量
 #       （ct direction reply，即代理下载方向），单个 IP 累计达到额度 -> 限速
 #       -> 到时自动解除、计数清零、重新累计。限速期间流量不计入下一轮。
 #
 # 用法：
-#   sh ip-quota-throttle-v2.1.sh                 # 交互菜单（自己设置额度/限速/时间）
-#   sh ip-quota-throttle-v2.1.sh install         # 按当前/默认参数安装（10GB / 5Mbps / 1小时）
-#   QUOTA_GB=20 LIMIT_MBPS=10 BAN_HOURS=2 sh ip-quota-throttle-v2.1.sh install
-#   sh ip-quota-throttle-v2.1.sh status          # 查看状态
-#   sh ip-quota-throttle-v2.1.sh clear-throttle  # 一键清除限流：解除所有被限速IP，保留累计计数
-#   sh ip-quota-throttle-v2.1.sh clear-limit     # 一键清除限速：清限速状态+计数，规则继续重新累计
-#   sh ip-quota-throttle-v2.1.sh clear-timer     # 一键清除时间：立即解除+清零计数，重新计时
-#   sh ip-quota-throttle-v2.1.sh uninstall       # 完全卸载
+#   sh ip-quota-throttle-v2.2.sh                 # 交互菜单（自己设置额度/限速/时间）
+#   sh ip-quota-throttle-v2.2.sh install         # 按当前/默认参数安装（10GB / 5Mbps / 1小时）
+#   QUOTA_GB=20 LIMIT_MBPS=10 BAN_HOURS=2 sh ip-quota-throttle-v2.2.sh install
+#   sh ip-quota-throttle-v2.2.sh status          # 查看状态
+#   sh ip-quota-throttle-v2.2.sh clear-throttle  # 一键清除限流：解除所有被限速IP，保留累计计数
+#   sh ip-quota-throttle-v2.2.sh clear-limit     # 一键清除限速：所有IP限速+计数全清，重新累计
+#   sh ip-quota-throttle-v2.2.sh clear-timer     # 一键清除时间：只解除被限IP并清其计数，其他IP计数保留
+#   sh ip-quota-throttle-v2.2.sh uninstall       # 完全卸载
 #
 # 注意：只适用于直连节点（Reality / SS 直连等）。CF 隧道节点不能用。
 
@@ -26,7 +26,7 @@ LOG_FILE=/var/log/ipquota.log
 
 # ---- 读取已保存配置（环境变量优先，其次配置文件，最后默认值）----
 SAVED_QUOTA_GB=""; SAVED_LIMIT_MBPS=""; SAVED_BAN_HOURS=""
-SAVED_IFACE=""; SAVED_MAIN_IP=""
+SAVED_IFACE=""; SAVED_MAIN_IP=""; SAVED_PUBLIC_IP=""
 if [ -f "$CONFIG_FILE" ]; then
   # shellcheck disable=SC1090
   . "$CONFIG_FILE" 2>/dev/null || true
@@ -35,6 +35,7 @@ if [ -f "$CONFIG_FILE" ]; then
   SAVED_BAN_HOURS="${CFG_BAN_HOURS:-}"
   SAVED_IFACE="${CFG_IFACE:-}"
   SAVED_MAIN_IP="${CFG_MAIN_IP:-}"
+  SAVED_PUBLIC_IP="${CFG_PUBLIC_IP:-}"
 fi
 
 QUOTA_GB="${QUOTA_GB:-${SAVED_QUOTA_GB:-10}}"
@@ -42,6 +43,7 @@ LIMIT_MBPS="${LIMIT_MBPS:-${SAVED_LIMIT_MBPS:-5}}"
 BAN_HOURS="${BAN_HOURS:-${SAVED_BAN_HOURS:-1}}"
 IFACE="${IFACE:-$SAVED_IFACE}"
 MAIN_IP="${MAIN_IP:-$SAVED_MAIN_IP}"
+PUBLIC_IP="${PUBLIC_IP:-$SAVED_PUBLIC_IP}"
 
 is_pos_int() {
   case "$1" in
@@ -65,6 +67,31 @@ require_running() {
   return 0
 }
 
+is_private_ip() {
+  case "$1" in
+    10.*|192.168.*|127.*|169.254.*) return 0 ;;
+    172.*)
+      o2=$(echo "$1" | cut -d. -f2)
+      case "$o2" in ''|*[!0-9]*) return 1 ;; esac
+      [ "$o2" -ge 16 ] && [ "$o2" -le 31 ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# 主IP显示：内网IP标注NAT，并带公网IP（若已查到）
+ip_display() {
+  if [ -z "${MAIN_IP:-}" ]; then echo "未知"; return; fi
+  if is_private_ip "$MAIN_IP"; then
+    if [ -n "${PUBLIC_IP:-}" ] && [ "$PUBLIC_IP" != "$MAIN_IP" ]; then
+      echo "$MAIN_IP（内网IP，NAT机器）/ 公网IP $PUBLIC_IP"
+    else
+      echo "$MAIN_IP（内网IP，NAT机器，公网IP不同）"
+    fi
+  else
+    echo "$MAIN_IP"
+  fi
+}
+
 # ---- 自动识别网卡和本机主 IP ----
 detect_net() {
   DETECTED_IFACE=""; DETECTED_IP=""
@@ -84,7 +111,19 @@ detect_net() {
   if [ -n "$DETECTED_IFACE" ]; then
     IFACE="$DETECTED_IFACE"
     [ -n "$DETECTED_IP" ] && MAIN_IP="$DETECTED_IP"
-    echo "自动识别：网卡 $IFACE，本机主 IP ${MAIN_IP:-未知}"
+    # 内网IP（NAT机器）：尝试查公网IP，2秒超时，失败不阻塞
+    if [ -n "${MAIN_IP:-}" ] && is_private_ip "$MAIN_IP"; then
+      PUBLIC_IP=""
+      if command -v curl >/dev/null 2>&1; then
+        PUBLIC_IP="$(curl -4 -s --max-time 2 https://api.ipify.org 2>/dev/null || true)"
+      elif command -v wget >/dev/null 2>&1; then
+        PUBLIC_IP="$(wget -qO- -T 2 https://api.ipify.org 2>/dev/null || true)"
+      fi
+      case "$PUBLIC_IP" in *[!0-9.]*) PUBLIC_IP="" ;; esac
+    else
+      PUBLIC_IP="$MAIN_IP"
+    fi
+    echo "自动识别：网卡 $IFACE，本机主 IP $(ip_display)"
   else
     IFACE=""
     echo "提示：没检测到默认网卡，回退为不限网卡统计（多网卡机器可能误计）"
@@ -99,13 +138,14 @@ CFG_LIMIT_MBPS=$LIMIT_MBPS
 CFG_BAN_HOURS=$BAN_HOURS
 CFG_IFACE=$IFACE
 CFG_MAIN_IP=$MAIN_IP
+CFG_PUBLIC_IP=$PUBLIC_IP
 EOF
 }
 
 show_status() {
   echo "========================================"
   echo " 当前规则：满 ${QUOTA_GB}GB 限速 ${LIMIT_MBPS}Mbps（持续 ${BAN_HOURS} 小时）"
-  echo " 网卡：${IFACE:-不限}    本机主 IP：${MAIN_IP:-未知}"
+  echo " 网卡：${IFACE:-不限}    本机主 IP：$(ip_display)"
   echo "========================================"
   echo ""
   echo ">>> 被限速的 IP（IPv4 / IPv6）"
@@ -113,8 +153,19 @@ show_status() {
     echo "  (ipquota 未运行)"
     return 0
   fi
-  t4="$(nft list set inet ipquota throttled4 2>/dev/null | sed -n '/elements = {/,/}/p' || true)"
-  t6="$(nft list set inet ipquota throttled6 2>/dev/null | sed -n '/elements = {/,/}/p' || true)"
+  print_throttled() {
+    nft list set inet ipquota "$1" 2>/dev/null | awk -v RS=',' '
+      /expires/ {
+        ip=""; remain=""
+        for (i=1; i<=NF; i++) {
+          if ($i == "expires") remain=$(i+1)
+          if (ip=="" && $i ~ /^[0-9a-fA-F.:]+$/ && $i ~ /[.:]/) ip=$i
+        }
+        if (ip != "") printf "  %-40s 剩余 %s\n", ip, remain
+      }' || true
+  }
+  t4="$(print_throttled throttled4 || true)"
+  t6="$(print_throttled throttled6 || true)"
   if [ -n "$t4" ]; then echo "$t4"; fi
   if [ -n "$t6" ]; then echo "$t6"; fi
   if [ -z "$t4" ] && [ -z "$t6" ]; then echo "  (无)"; fi
@@ -130,7 +181,8 @@ show_status() {
         }
         if (ip != "" && bytes > 0) {
           if (bytes >= 1000000000) printf "  %-40s %.2f GB\n", ip, bytes/1000000000
-          else printf "  %-40s %.2f MB\n", ip, bytes/1000000
+          else if (bytes >= 1000000) printf "  %-40s %.2f MB\n", ip, bytes/1000000
+          else printf "  %-40s %.2f KB\n", ip, bytes/1000
         }
       }' || true
   }
@@ -153,22 +205,32 @@ do_clear_throttle() {
   echo "已清除限流：所有 IP 立即恢复满速，累计计数保留（再下满 ${QUOTA_GB}GB 还会限速）。"
 }
 
-# 4 一键清除限速：清限速状态 + 累计计数，规则继续运行重新累计
+# 4 一键清除限速：所有IP限速状态 + 累计计数全清，规则继续运行重新累计
 do_clear_limit() {
   require_running || return 0
   flush_set throttled4; flush_set throttled6
   flush_set meter4; flush_set meter6
   flush_set usage4; flush_set usage6
-  echo "已清除限速：限速状态和累计计数全部清零，规则继续运行，从现在重新累计。"
+  echo "已清除限速：所有IP限速状态和累计计数全部清零，规则继续运行，从现在重新累计。"
 }
 
-# 5 一键清除时间：清掉限速剩余时间 = 立即解除 + 清零计数重新计时
+# 5 一键清除时间：只动被限速的IP——解除其限速并清其计数重新计时，
+#   其他未被限IP的累计计数保留（与4全清、3只解除不清计数都不同）
 do_clear_timer() {
   require_running || return 0
+  for pair in "throttled4 usage4" "throttled6 usage6"; do
+    set -- $pair
+    nft list set inet ipquota "$1" 2>/dev/null | awk -v RS=',' '
+      /expires/ {
+        for (i=1; i<=NF; i++)
+          if ($i ~ /^[0-9a-fA-F.:]+$/ && $i ~ /[.:]/) { print $i; break }
+      }' | while read -r ip; do
+      [ -n "$ip" ] && nft delete element inet ipquota "$2" "{ $ip }" 2>/dev/null || true
+    done || true
+  done
   flush_set throttled4; flush_set throttled6
   flush_set meter4; flush_set meter6
-  flush_set usage4; flush_set usage6
-  echo "已清除时间：限速剩余时间清零，立即恢复满速，额度重新计时。"
+  echo "已清除时间：被限速IP剩余时间清零、立即满速且其计数清零重新计时，其他IP计数保留。"
 }
 
 do_uninstall() {
@@ -183,7 +245,12 @@ do_uninstall() {
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   if command -v crontab >/dev/null 2>&1; then
-    (crontab -l 2>/dev/null | grep -v 'ipquota-check.sh' || true) | crontab - 2>/dev/null || true
+    remaining="$(crontab -l 2>/dev/null | grep -v 'ipquota-check.sh' | grep -v '^#' | grep -v '^$' || true)"
+    if [ -z "$remaining" ]; then
+      crontab -r 2>/dev/null || true
+    else
+      (crontab -l 2>/dev/null | grep -v 'ipquota-check.sh' || true) | crontab - 2>/dev/null || true
+    fi
   fi
   echo "ipquota 已完全卸载并清理残留文件（含日志）。"
 }
@@ -292,7 +359,7 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload || true
-    systemctl enable ipquota.service >/dev/null 2>&1 || true
+    systemctl enable --now ipquota.service >/dev/null 2>&1 || systemctl start ipquota.service >/dev/null 2>&1 || true
   elif command -v rc-update >/dev/null 2>&1; then
     cat > /etc/local.d/ipquota.start <<'EOF'
 #!/bin/sh
@@ -313,7 +380,7 @@ EOF
   save_config
   echo "========================================"
   echo " ipquota 安装成功！"
-  echo " 网卡：${IFACE:-不限} / 主 IP：${MAIN_IP:-未知}"
+  echo " 网卡：${IFACE:-不限} / 主 IP：$(ip_display)"
   echo " 规则：单 IP 下满 ${QUOTA_GB}GB -> 限速 ${LIMIT_MBPS}Mbps -> ${BAN_HOURS} 小时后自动解除（IPv4+IPv6）"
   echo " 日志：$LOG_FILE"
   echo "========================================"
@@ -346,15 +413,15 @@ menu_install() {
 show_menu() {
   while true; do
     echo ""
-    echo "========== 单 IP 下载额度限速 v2.1 =========="
+    echo "========== 单 IP 下载额度限速 v2.2 =========="
     echo " 当前：满 ${QUOTA_GB}GB 限速 ${LIMIT_MBPS}Mbps，${BAN_HOURS} 小时后解除"
-    echo " 网卡：${IFACE:-未识别}    本机主 IP：${MAIN_IP:-未识别}"
+    echo " 网卡：${IFACE:-未识别}    本机主 IP：$(ip_display)"
     echo "--------------------------------------------"
     echo " 1) 安装/更新规则（自己设置额度GB/限速Mbps/时间小时）"
     echo " 2) 查看状态（谁被限速、各 IP 累计流量）"
     echo " 3) 一键清除限流（解除所有被限速IP，保留累计计数）"
-    echo " 4) 一键清除限速（清限速状态+累计计数，规则继续重新累计）"
-    echo " 5) 一键清除时间（限速剩余时间清零，立即解除+清零重新计时）"
+    echo " 4) 一键清除限速（所有IP限速+计数全清，重新累计）"
+    echo " 5) 一键清除时间（只解除被限IP并清其计数，其他IP计数保留）"
     echo " 6) 完全卸载"
     echo " 0) 退出"
     echo "============================================"
@@ -382,8 +449,8 @@ case "${1:-menu}" in
   clear-timer)    do_clear_timer ;;
   uninstall)      do_uninstall ;;
   *)
-    echo "用法: sh ip-quota-throttle-v2.1.sh [menu|install|status|clear-throttle|clear-limit|clear-timer|uninstall]"
-    echo "参数: QUOTA_GB=额度GB LIMIT_MBPS=限速Mbps BAN_HOURS=解除小时 sh ip-quota-throttle-v2.1.sh install"
+    echo "用法: sh ip-quota-throttle-v2.2.sh [menu|install|status|clear-throttle|clear-limit|clear-timer|uninstall]"
+    echo "参数: QUOTA_GB=额度GB LIMIT_MBPS=限速Mbps BAN_HOURS=解除小时 sh ip-quota-throttle-v2.2.sh install"
     exit 1
     ;;
 esac
