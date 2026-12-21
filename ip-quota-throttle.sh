@@ -1,19 +1,19 @@
 #!/bin/sh
-# 单 IP 下载额度限速 v2.2（Debian + Alpine 通用，纯 nftables，不碰 tc）
+# 单 IP 下载额度限速 v2.3（Debian + Alpine 通用，纯 nftables，不碰 tc）
 #
 # 原理：自动识别默认网卡和本机主 IP，只统计该网卡回程给客户端 IP 的流量
 #       （ct direction reply，即代理下载方向），单个 IP 累计达到额度 -> 限速
 #       -> 到时自动解除、计数清零、重新累计。限速期间流量不计入下一轮。
 #
 # 用法：
-#   sh ip-quota-throttle-v2.2.sh                 # 交互菜单（自己设置额度/限速/时间）
-#   sh ip-quota-throttle-v2.2.sh install         # 按当前/默认参数安装（10GB / 5Mbps / 1小时）
-#   QUOTA_GB=20 LIMIT_MBPS=10 BAN_HOURS=2 sh ip-quota-throttle-v2.2.sh install
-#   sh ip-quota-throttle-v2.2.sh status          # 查看状态
-#   sh ip-quota-throttle-v2.2.sh clear-throttle  # 一键清除限流：解除所有被限速IP，保留累计计数
-#   sh ip-quota-throttle-v2.2.sh clear-limit     # 一键清除限速：所有IP限速+计数全清，重新累计
-#   sh ip-quota-throttle-v2.2.sh clear-timer     # 一键清除时间：只解除被限IP并清其计数，其他IP计数保留
-#   sh ip-quota-throttle-v2.2.sh uninstall       # 完全卸载
+#   sh ip-quota-throttle.sh                 # 交互菜单（自己设置额度/限速/时间）
+#   sh ip-quota-throttle.sh install         # 按当前/默认参数安装（10GB / 5Mbps / 1小时）
+#   QUOTA_GB=20 LIMIT_MBPS=10 BAN_HOURS=2 sh ip-quota-throttle.sh install
+#   sh ip-quota-throttle.sh status          # 查看状态
+#   sh ip-quota-throttle.sh clear-throttle  # 一键清除限流：解除所有被限速IP，保留累计计数
+#   sh ip-quota-throttle.sh clear-limit     # 一键清除限速：所有IP限速+计数全清，重新累计
+#   sh ip-quota-throttle.sh clear-timer     # 一键清除时间：只解除被限IP并清其计数，其他IP计数保留
+#   sh ip-quota-throttle.sh uninstall       # 完全卸载
 #
 # 注意：只适用于直连节点（Reality / SS 直连等）。CF 隧道节点不能用。
 
@@ -143,6 +143,10 @@ EOF
 }
 
 show_status() {
+  if [ ! -f "$CONFIG_FILE" ] && ! nft list table inet ipquota >/dev/null 2>&1; then
+    echo "ipquota 未安装（无配置、无规则表）。运行 install 或菜单选 1 安装。"
+    return 0
+  fi
   echo "========================================"
   echo " 当前规则：满 ${QUOTA_GB}GB 限速 ${LIMIT_MBPS}Mbps（持续 ${BAN_HOURS} 小时）"
   echo " 网卡：${IFACE:-不限}    本机主 IP：$(ip_display)"
@@ -234,6 +238,10 @@ do_clear_timer() {
 }
 
 do_uninstall() {
+  if [ ! -e "$CONFIG_DIR" ] && [ ! -e /usr/local/bin/ipquota-check.sh ] && [ ! -e /etc/systemd/system/ipquota.service ] && [ ! -e /etc/local.d/ipquota.start ] && ! nft list table inet ipquota >/dev/null 2>&1; then
+    echo "ipquota 未安装，无需卸载。"
+    return 0
+  fi
   nft delete table inet ipquota 2>/dev/null || true
   rm -rf "$CONFIG_DIR"
   rm -f /usr/local/bin/ipquota-check.sh \
@@ -296,12 +304,13 @@ table inet ipquota {
     set meter6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; size 65536; }
     chain output {
         type filter hook output priority 0; policy accept;
-        ${OIF}ct direction reply ip daddr @throttled4 update @meter4 { ip daddr limit rate over $LIMIT_KBYTES kbytes/second burst $BURST_KBYTES kbytes } drop
-        ${OIF}ct direction reply ip6 daddr @throttled6 update @meter6 { ip6 daddr limit rate over $LIMIT_KBYTES kbytes/second burst $BURST_KBYTES kbytes } drop
-        ${OIF}ct direction reply ip daddr @throttled4 return
-        ${OIF}ct direction reply ip6 daddr @throttled6 return
-        ${OIF}ct direction reply update @usage4 { ip daddr }
-        ${OIF}ct direction reply update @usage6 { ip6 daddr }
+        ${OIF}ct direction reply meta l4proto tcp tcp flags & rst == rst return
+        ${OIF}ct state established,related ct direction reply ip daddr @throttled4 update @meter4 { ip daddr limit rate over $LIMIT_KBYTES kbytes/second burst $BURST_KBYTES kbytes } drop
+        ${OIF}ct state established,related ct direction reply ip6 daddr @throttled6 update @meter6 { ip6 daddr limit rate over $LIMIT_KBYTES kbytes/second burst $BURST_KBYTES kbytes } drop
+        ${OIF}ct state established,related ct direction reply ip daddr @throttled4 return
+        ${OIF}ct state established,related ct direction reply ip6 daddr @throttled6 return
+        ${OIF}ct state established,related ct direction reply update @usage4 { ip daddr }
+        ${OIF}ct state established,related ct direction reply update @usage6 { ip6 daddr }
     }
 }
 EOF
@@ -319,6 +328,15 @@ QUOTA_BYTES=$QUOTA_BYTES
 BAN_HOURS=$BAN_HOURS
 LIMIT_MBPS=$LIMIT_MBPS
 LOG_FILE=$LOG_FILE
+# 自愈：规则表被其他防火墙 reload 冲掉时自动 reload，失败写日志不崩
+if ! nft list table inet ipquota >/dev/null 2>&1; then
+  if nft -f /usr/local/lib/ipquota/ipquota.nft 2>/dev/null; then
+    echo "\$(date '+%F %T') self-heal: ipquota table missing, reloaded" >> "\$LOG_FILE"
+  else
+    echo "\$(date '+%F %T') self-heal FAILED: cannot reload ipquota table" >> "\$LOG_FILE"
+    exit 0
+  fi
+fi
 check_set() {
   usage_set="\$1"; throttled_set="\$2"
   nft list set inet ipquota "\$usage_set" 2>/dev/null | awk -v RS=',' '
@@ -413,7 +431,7 @@ menu_install() {
 show_menu() {
   while true; do
     echo ""
-    echo "========== 单 IP 下载额度限速 v2.2 =========="
+    echo "========== 单 IP 下载额度限速 v2.3 =========="
     echo " 当前：满 ${QUOTA_GB}GB 限速 ${LIMIT_MBPS}Mbps，${BAN_HOURS} 小时后解除"
     echo " 网卡：${IFACE:-未识别}    本机主 IP：$(ip_display)"
     echo "--------------------------------------------"
@@ -449,8 +467,8 @@ case "${1:-menu}" in
   clear-timer)    do_clear_timer ;;
   uninstall)      do_uninstall ;;
   *)
-    echo "用法: sh ip-quota-throttle-v2.2.sh [menu|install|status|clear-throttle|clear-limit|clear-timer|uninstall]"
-    echo "参数: QUOTA_GB=额度GB LIMIT_MBPS=限速Mbps BAN_HOURS=解除小时 sh ip-quota-throttle-v2.2.sh install"
+    echo "用法: sh ip-quota-throttle.sh [menu|install|status|clear-throttle|clear-limit|clear-timer|uninstall]"
+    echo "参数: QUOTA_GB=额度GB LIMIT_MBPS=限速Mbps BAN_HOURS=解除小时 sh ip-quota-throttle.sh install"
     exit 1
     ;;
 esac
