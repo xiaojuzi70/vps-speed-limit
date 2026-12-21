@@ -1,5 +1,5 @@
 #!/bin/sh
-# 单 IP 下载额度限速 v2.3（Debian + Alpine 通用，纯 nftables，不碰 tc）
+# 单 IP 下载额度限速 v2.4（Debian + Alpine 通用，纯 nftables，不碰 tc）
 #
 # 原理：自动识别默认网卡和本机主 IP，只统计该网卡回程给客户端 IP 的流量
 #       （ct direction reply，即代理下载方向），单个 IP 累计达到额度 -> 限速
@@ -13,7 +13,11 @@
 #   sh ip-quota-throttle.sh clear-throttle  # 一键清除限流：解除所有被限速IP，保留累计计数
 #   sh ip-quota-throttle.sh clear-limit     # 一键清除限速：所有IP限速+计数全清，重新累计
 #   sh ip-quota-throttle.sh clear-timer     # 一键清除时间：只解除被限IP并清其计数，其他IP计数保留
+#   sh ip-quota-throttle.sh unthrottle <IP> [IP...]   # 解除指定IP限速并清零其计数（--keep 保留计数）
+#   sh ip-quota-throttle.sh unthrottle-all  # 解除所有IP限速，保留累计计数
+#   sh ip-quota-throttle.sh clear-usage <IP> [IP...]  # 清除指定IP用量计数（不限速状态）
 #   sh ip-quota-throttle.sh uninstall       # 完全卸载
+#   菜单 6/7 可按编号选择 IP 解除限速 / 清除用量（多选如 1,3，all=全部）
 #
 # 注意：只适用于直连节点（Reality / SS 直连等）。CF 隧道节点不能用。
 
@@ -142,6 +146,157 @@ CFG_PUBLIC_IP=$PUBLIC_IP
 EOF
 }
 
+# ---- IP 列表与单 IP 操作（v2.4）----
+# 被限速 IP：每行 "IP 剩余时间"（IPv4 在前，IPv6 在后）
+list_throttled() {
+  for s in throttled4 throttled6; do
+    nft list set inet ipquota "$s" 2>/dev/null | awk -v RS=',' '
+      /expires/ {
+        ip=""; remain=""
+        for (i=1; i<=NF; i++) {
+          if ($i == "expires") remain=$(i+1)
+          if (ip=="" && $i ~ /^[0-9a-fA-F.:]+$/ && $i ~ /[.:]/) ip=$i
+        }
+        if (ip != "") print ip, remain
+      }' || true
+  done
+}
+
+# 各 IP 用量：每行 "字节数 IP"，按用量从大到小排序
+list_usage() {
+  for s in usage4 usage6; do
+    nft list set inet ipquota "$s" 2>/dev/null | awk -v RS=',' '
+      /bytes/ {
+        ip=""; bytes=0
+        for (i=1; i<=NF; i++) {
+          if ($i == "bytes") bytes=$(i+1)
+          if (ip=="" && $i ~ /^[0-9a-fA-F.:]+$/ && $i ~ /[.:]/) ip=$i
+        }
+        if (ip != "" && bytes > 0) print bytes, ip
+      }' || true
+  done | sort -rn || true
+}
+
+fmt_bytes() {
+  awk -v b="$1" 'BEGIN{
+    if (b >= 1000000000) printf "%.2f GB", b/1000000000
+    else if (b >= 1000000) printf "%.2f MB", b/1000000
+    else printf "%.2f KB", b/1000
+  }'
+}
+
+quota_pct() {
+  awk -v b="$1" -v q="$QUOTA_GB" 'BEGIN{
+    if (q+0 > 0) printf "%.1f%%", b/(q*1000000000)*100
+    else printf "-"
+  }'
+}
+
+valid_ip() {
+  case "$1" in
+    *:*)
+      case "$1" in *[!0-9a-fA-F:.]*) return 1 ;; esac
+      return 0 ;;
+    *.*.*.*)
+      oldifs=$IFS; IFS=.
+      set -- $1
+      IFS=$oldifs
+      [ $# -eq 4 ] || return 1
+      for o in "$@"; do
+        case "$o" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$o" -le 255 ] 2>/dev/null || return 1
+      done
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 按 IP 家族输出 "throttledX usageX meterX"
+ip_sets() {
+  case "$1" in
+    *:*) echo "throttled6 usage6 meter6" ;;
+    *)   echo "throttled4 usage4 meter4" ;;
+  esac
+}
+
+in_set() {
+  nft get element inet ipquota "$1" "{ $2 }" >/dev/null 2>&1
+}
+
+# 解除单个 IP 限速；$2=keep 保留其用量计数，否则一并清零重新累计
+unthrottle_one() {
+  ip="$1"; mode="${2:-clear}"
+  if ! valid_ip "$ip"; then
+    echo "  跳过：$ip 不是有效 IP"
+    return 1
+  fi
+  set -- $(ip_sets "$ip"); tset="$1"; uset="$2"; mset="$3"
+  if ! in_set "$tset" "$ip"; then
+    echo "  $ip 不在限速名单里，无需解除。"
+    return 1
+  fi
+  nft delete element inet ipquota "$tset" "{ $ip }" 2>/dev/null || true
+  nft delete element inet ipquota "$mset" "{ $ip }" 2>/dev/null || true
+  if [ "$mode" = "keep" ]; then
+    echo "  已解除 $ip 限速（用量计数保留）。"
+  else
+    nft delete element inet ipquota "$uset" "{ $ip }" 2>/dev/null || true
+    echo "  已解除 $ip 限速，用量计数清零重新累计。"
+  fi
+}
+
+# 清除单个 IP 用量计数（不改变限速状态）
+clear_usage_one() {
+  ip="$1"
+  if ! valid_ip "$ip"; then
+    echo "  跳过：$ip 不是有效 IP"
+    return 1
+  fi
+  set -- $(ip_sets "$ip"); tset="$1"; uset="$2"
+  if ! in_set "$uset" "$ip"; then
+    echo "  $ip 没有用量记录，无需清除。"
+    return 1
+  fi
+  nft delete element inet ipquota "$uset" "{ $ip }" 2>/dev/null || true
+  if in_set "$tset" "$ip"; then
+    echo "  已清除 $ip 用量计数（注意：该 IP 仍在限速中，解除限速请用菜单 6）。"
+  else
+    echo "  已清除 $ip 用量计数，从零重新累计。"
+  fi
+}
+
+# 解析编号选择：$1=列表文件(每行首字段为IP) $2=输入 $3=输出文件(选中IP每行一个)
+# 支持多选 1,3 / 1 3 / all；0、空、乱输、越界返回非0且不写输出
+parse_selection() {
+  total=$(awk 'END{print NR+0}' "$1")
+  : > "$3"
+  case "$2" in
+    0|'') return 1 ;;
+    all|ALL)
+      awk '{print $1}' "$1" > "$3"
+      [ -s "$3" ]; return ;;
+  esac
+  nums=$(echo "$2" | tr ',' ' ')
+  for n in $nums; do
+    case "$n" in
+      ''|*[!0-9]*)
+        echo "无效编号：$n（请输入数字编号，多选如 1,3，或 all）"
+        : > "$3"; return 1 ;;
+    esac
+    # 去前导零；超长数字直接判越界，避免 test 整数溢出报错
+    n=$(echo "$n" | sed 's/^0*//')
+    [ -z "$n" ] && n=0
+    if [ "${#n}" -gt 9 ] || [ "$n" -lt 1 ] || [ "$n" -gt "$total" ]; then
+      echo "编号 $n 超出范围（1-$total）"
+      : > "$3"; return 1
+    fi
+    picked=$(sed -n "${n}p" "$1" | awk '{print $1}')
+    # 重复编号只处理一次
+    grep -qx "$picked" "$3" 2>/dev/null || echo "$picked" >> "$3"
+  done
+  [ -s "$3" ]
+}
+
 show_status() {
   if [ ! -f "$CONFIG_FILE" ] && ! nft list table inet ipquota >/dev/null 2>&1; then
     echo "ipquota 未安装（无配置、无规则表）。运行 install 或菜单选 1 安装。"
@@ -152,49 +307,32 @@ show_status() {
   echo " 网卡：${IFACE:-不限}    本机主 IP：$(ip_display)"
   echo "========================================"
   echo ""
-  echo ">>> 被限速的 IP（IPv4 / IPv6）"
   if ! command -v nft >/dev/null 2>&1 || ! nft list table inet ipquota >/dev/null 2>&1; then
-    echo "  (ipquota 未运行)"
+    echo ">>> (ipquota 未运行)"
     return 0
   fi
-  print_throttled() {
-    nft list set inet ipquota "$1" 2>/dev/null | awk -v RS=',' '
-      /expires/ {
-        ip=""; remain=""
-        for (i=1; i<=NF; i++) {
-          if ($i == "expires") remain=$(i+1)
-          if (ip=="" && $i ~ /^[0-9a-fA-F.:]+$/ && $i ~ /[.:]/) ip=$i
-        }
-        if (ip != "") printf "  %-40s 剩余 %s\n", ip, remain
-      }' || true
-  }
-  t4="$(print_throttled throttled4 || true)"
-  t6="$(print_throttled throttled6 || true)"
-  if [ -n "$t4" ]; then echo "$t4"; fi
-  if [ -n "$t6" ]; then echo "$t6"; fi
-  if [ -z "$t4" ] && [ -z "$t6" ]; then echo "  (无)"; fi
+  echo ">>> 被限速的 IP（限速 ${LIMIT_MBPS}Mbps）"
+  tlist="$(list_throttled || true)"
+  if [ -n "$tlist" ]; then
+    echo "$tlist" | awk -v lim="$LIMIT_MBPS" \
+      '{printf "  %d) %-40s 剩余 %-12s 限速 %sMbps\n", NR, $1, $2, lim}'
+  else
+    echo "  (无)"
+  fi
   echo ""
-  echo ">>> 各 IP 累计下载流量"
-  print_usage() {
-    nft list set inet ipquota "$1" 2>/dev/null | awk -v RS=',' '
-      /bytes/ {
-        ip=""; bytes=0
-        for (i=1; i<=NF; i++) {
-          if ($i == "bytes") bytes=$(i+1)
-          if (ip=="" && $i ~ /^[0-9a-fA-F.:]+$/ && $i ~ /[.:]/) ip=$i
-        }
-        if (ip != "" && bytes > 0) {
-          if (bytes >= 1000000000) printf "  %-40s %.2f GB\n", ip, bytes/1000000000
-          else if (bytes >= 1000000) printf "  %-40s %.2f MB\n", ip, bytes/1000000
-          else printf "  %-40s %.2f KB\n", ip, bytes/1000
-        }
-      }' || true
-  }
-  u4="$(print_usage usage4 || true)"
-  u6="$(print_usage usage6 || true)"
-  if [ -n "$u4" ]; then echo "$u4"; fi
-  if [ -n "$u6" ]; then echo "$u6"; fi
-  if [ -z "$u4" ] && [ -z "$u6" ]; then echo "  (无记录)"; fi
+  echo ">>> 各 IP 累计下载流量（按用量从大到小，额度 ${QUOTA_GB}GB）"
+  ulist="$(list_usage || true)"
+  if [ -n "$ulist" ]; then
+    echo "$ulist" | {
+      n=0
+      while read -r bytes ip; do
+        n=$((n+1))
+        printf "  %d) %-40s %10s  占额度 %s\n" "$n" "$ip" "$(fmt_bytes "$bytes")" "$(quota_pct "$bytes")"
+      done
+    }
+  else
+    echo "  (无记录)"
+  fi
 }
 
 flush_set() {
@@ -235,6 +373,91 @@ do_clear_timer() {
   flush_set throttled4; flush_set throttled6
   flush_set meter4; flush_set meter6
   echo "已清除时间：被限速IP剩余时间清零、立即满速且其计数清零重新计时，其他IP计数保留。"
+}
+
+# unthrottle [--keep] <IP> [IP...]：解除指定IP限速（默认清零其计数，--keep 保留）
+do_unthrottle() {
+  require_running || return 0
+  mode=clear
+  if [ "${1:-}" = "--keep" ]; then mode=keep; shift; fi
+  if [ $# -eq 0 ]; then
+    echo "用法: sh ip-quota-throttle.sh unthrottle [--keep] <IP> [IP...]"
+    return 0
+  fi
+  for ip in "$@"; do unthrottle_one "$ip" "$mode" || true; done
+}
+
+# unthrottle-all：解除所有IP限速，保留累计计数（同菜单 3）
+do_unthrottle_all() {
+  require_running || return 0
+  flush_set throttled4; flush_set throttled6
+  flush_set meter4; flush_set meter6
+  echo "已解除所有 IP 限速，累计计数保留（再下满 ${QUOTA_GB}GB 还会限速）。"
+}
+
+# clear-usage <IP> [IP...]：清除指定IP用量计数
+do_clear_usage() {
+  require_running || return 0
+  if [ $# -eq 0 ]; then
+    echo "用法: sh ip-quota-throttle.sh clear-usage <IP> [IP...]"
+    return 0
+  fi
+  for ip in "$@"; do clear_usage_one "$ip" || true; done
+}
+
+# 菜单 6：按编号选择 IP 解除限速
+menu_unthrottle() {
+  require_running || return 0
+  tmp="/tmp/ipquota_pick.$$"
+  list_throttled > "$tmp"
+  if [ ! -s "$tmp" ]; then
+    echo "当前没有被限速的 IP。"
+    rm -f "$tmp"; return 0
+  fi
+  echo "被限速 IP（限速 ${LIMIT_MBPS}Mbps）："
+  awk '{printf "  %d) %-40s 剩余 %s\n", NR, $1, $2}' "$tmp"
+  printf "输入编号解除（多选如 1,3；all=全部；0=取消）: "
+  read -r sel || sel=0
+  if ! parse_selection "$tmp" "$sel" "$tmp.sel"; then
+    echo "已取消，未解除任何 IP。"
+    rm -f "$tmp" "$tmp.sel"; return 0
+  fi
+  printf "同时清零选中 IP 的用量计数重新累计？[Y/n]: "
+  read -r ans || ans=""
+  case "$ans" in n|N) mode=keep ;; *) mode=clear ;; esac
+  while read -r ip; do
+    [ -n "$ip" ] && unthrottle_one "$ip" "$mode" || true
+  done < "$tmp.sel"
+  rm -f "$tmp" "$tmp.sel"
+}
+
+# 菜单 7：按编号选择 IP 清除用量计数
+menu_clear_usage() {
+  require_running || return 0
+  tmp="/tmp/ipquota_pick.$$"
+  list_usage | awk '{print $2, $1}' > "$tmp"
+  if [ ! -s "$tmp" ]; then
+    echo "当前没有 IP 用量记录。"
+    rm -f "$tmp"; return 0
+  fi
+  echo "各 IP 用量（按用量从大到小，额度 ${QUOTA_GB}GB）："
+  {
+    n=0
+    while read -r ip bytes; do
+      n=$((n+1))
+      printf "  %d) %-40s %10s  占额度 %s\n" "$n" "$ip" "$(fmt_bytes "$bytes")" "$(quota_pct "$bytes")"
+    done
+  } < "$tmp"
+  printf "输入编号清除用量（多选如 1,3；all=全部；0=取消）: "
+  read -r sel || sel=0
+  if ! parse_selection "$tmp" "$sel" "$tmp.sel"; then
+    echo "已取消，未清除任何用量。"
+    rm -f "$tmp" "$tmp.sel"; return 0
+  fi
+  while read -r ip; do
+    [ -n "$ip" ] && clear_usage_one "$ip" || true
+  done < "$tmp.sel"
+  rm -f "$tmp" "$tmp.sel"
 }
 
 do_uninstall() {
@@ -431,7 +654,7 @@ menu_install() {
 show_menu() {
   while true; do
     echo ""
-    echo "========== 单 IP 下载额度限速 v2.3 =========="
+    echo "========== 单 IP 下载额度限速 v2.4 =========="
     echo " 当前：满 ${QUOTA_GB}GB 限速 ${LIMIT_MBPS}Mbps，${BAN_HOURS} 小时后解除"
     echo " 网卡：${IFACE:-未识别}    本机主 IP：$(ip_display)"
     echo "--------------------------------------------"
@@ -440,10 +663,12 @@ show_menu() {
     echo " 3) 一键清除限流（解除所有被限速IP，保留累计计数）"
     echo " 4) 一键清除限速（所有IP限速+计数全清，重新累计）"
     echo " 5) 一键清除时间（只解除被限IP并清其计数，其他IP计数保留）"
-    echo " 6) 完全卸载"
+    echo " 6) 选择 IP 解除限速（按编号，可多选）"
+    echo " 7) 选择 IP 清除用量计数（按编号，可多选）"
+    echo " 8) 完全卸载"
     echo " 0) 退出"
     echo "============================================"
-    printf "请选择 [0-6]: "
+    printf "请选择 [0-8]: "
     read -r choice || choice=0
     case "$choice" in
       1) menu_install ;;
@@ -451,23 +676,30 @@ show_menu() {
       3) do_clear_throttle ;;
       4) do_clear_limit ;;
       5) do_clear_timer ;;
-      6) do_uninstall ;;
+      6) menu_unthrottle ;;
+      7) menu_clear_usage ;;
+      8) do_uninstall ;;
       0) echo "退出。"; exit 0 ;;
-      *) echo "无效选项，请输入 0-6。" ;;
+      *) echo "无效选项，请输入 0-8。" ;;
     esac
   done
 }
 
-case "${1:-menu}" in
+cmd="${1:-menu}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
   menu)           show_menu ;;
   install)        do_install ;;
   status)         show_status ;;
   clear-throttle) do_clear_throttle ;;
   clear-limit)    do_clear_limit ;;
   clear-timer)    do_clear_timer ;;
+  unthrottle)     do_unthrottle "$@" ;;
+  unthrottle-all) do_unthrottle_all ;;
+  clear-usage)    do_clear_usage "$@" ;;
   uninstall)      do_uninstall ;;
   *)
-    echo "用法: sh ip-quota-throttle.sh [menu|install|status|clear-throttle|clear-limit|clear-timer|uninstall]"
+    echo "用法: sh ip-quota-throttle.sh [menu|install|status|clear-throttle|clear-limit|clear-timer|unthrottle <IP>|unthrottle-all|clear-usage <IP>|uninstall]"
     echo "参数: QUOTA_GB=额度GB LIMIT_MBPS=限速Mbps BAN_HOURS=解除小时 sh ip-quota-throttle.sh install"
     exit 1
     ;;
