@@ -1,5 +1,5 @@
 #!/bin/sh
-# 单 IP 下载额度限速 v2.4（Debian + Alpine 通用，纯 nftables，不碰 tc）
+# 单 IP 下载额度限速 v2.5（Debian + Alpine 通用，纯 nftables，不碰 tc）
 #
 # 原理：自动识别默认网卡和本机主 IP，只统计该网卡回程给客户端 IP 的流量
 #       （ct direction reply，即代理下载方向），单个 IP 累计达到额度 -> 限速
@@ -20,6 +20,8 @@
 #   菜单 6/7 可按编号选择 IP 解除限速 / 清除用量（多选如 1,3，all=全部）
 #
 # 注意：只适用于直连节点（Reality / SS 直连等）。CF 隧道节点不能用。
+#       用量计数 24 小时无流量自动清零（usage 集合 timeout 24h，有流量会刷新）；
+#       慢慢下、24 小时内累计不到额度的 IP 不会被限速。
 
 set -e
 
@@ -27,6 +29,14 @@ CONFIG_DIR=/usr/local/lib/ipquota
 CONFIG_FILE=$CONFIG_DIR/config
 NFT_FILE=$CONFIG_DIR/ipquota.nft
 LOG_FILE=/var/log/ipquota.log
+
+# 去前导零规范化：08/09 不能进 $(( )) 算术（八进制报错），010 会被按 8 算
+norm_pos_int() {
+  case "$1" in
+    ''|*[!0-9]*) echo "$1" ;;
+    *) v=$(echo "$1" | sed 's/^0*//'); echo "${v:-0}" ;;
+  esac
+}
 
 # ---- 读取已保存配置（环境变量优先，其次配置文件，最后默认值）----
 SAVED_QUOTA_GB=""; SAVED_LIMIT_MBPS=""; SAVED_BAN_HOURS=""
@@ -48,6 +58,10 @@ BAN_HOURS="${BAN_HOURS:-${SAVED_BAN_HOURS:-1}}"
 IFACE="${IFACE:-$SAVED_IFACE}"
 MAIN_IP="${MAIN_IP:-$SAVED_MAIN_IP}"
 PUBLIC_IP="${PUBLIC_IP:-$SAVED_PUBLIC_IP}"
+# 环境变量/config 里的前导零统一规范化（08->8，010->10，000->0 判无效）
+QUOTA_GB=$(norm_pos_int "$QUOTA_GB")
+LIMIT_MBPS=$(norm_pos_int "$LIMIT_MBPS")
+BAN_HOURS=$(norm_pos_int "$BAN_HOURS")
 
 is_pos_int() {
   case "$1" in
@@ -57,6 +71,9 @@ is_pos_int() {
 }
 
 validate_params() {
+  QUOTA_GB=$(norm_pos_int "$QUOTA_GB")
+  LIMIT_MBPS=$(norm_pos_int "$LIMIT_MBPS")
+  BAN_HOURS=$(norm_pos_int "$BAN_HOURS")
   if ! is_pos_int "$QUOTA_GB" || ! is_pos_int "$LIMIT_MBPS" || ! is_pos_int "$BAN_HOURS"; then
     echo "错误：QUOTA_GB（GB）、LIMIT_MBPS（Mbps）、BAN_HOURS（小时）必须为正整数"
     exit 1
@@ -146,7 +163,7 @@ CFG_PUBLIC_IP=$PUBLIC_IP
 EOF
 }
 
-# ---- IP 列表与单 IP 操作（v2.4）----
+# ---- IP 列表与单 IP 操作（v2.5）----
 # 被限速 IP：每行 "IP 剩余时间"（IPv4 在前，IPv6 在后）
 list_throttled() {
   for s in throttled4 throttled6; do
@@ -196,14 +213,41 @@ valid_ip() {
   case "$1" in
     *:*)
       case "$1" in *[!0-9a-fA-F:.]*) return 1 ;; esac
-      return 0 ;;
+      # 加强 IPv6 校验：拒绝 :::、多个 ::、单冒号开头/结尾、超长段、段数不对
+      awk -v ip="$1" 'BEGIN{
+        if (ip ~ /:::/) exit 1
+        tmp = ip; dc = gsub(/::/, "#", tmp)
+        if (dc > 1) exit 1
+        if (ip ~ /^:[^:]/) exit 1
+        if (ip ~ /[^:]:$/) exit 1
+        if (ip == ":") exit 1
+        n = split(ip, parts, ":"); groups = 0
+        for (i = 1; i <= n; i++) {
+          g = parts[i]
+          if (g == "") continue
+          if (g ~ /\./) {
+            if (i != n) exit 1
+            m = split(g, oct, ".")
+            if (m != 4) exit 1
+            for (j = 1; j <= 4; j++)
+              if (oct[j] !~ /^[0-9]+$/ || length(oct[j]) > 3 || oct[j] + 0 > 255) exit 1
+            groups += 2
+          } else {
+            if (g !~ /^[0-9a-fA-F]+$/ || length(g) > 4) exit 1
+            groups++
+          }
+        }
+        if (dc == 1) { if (groups > 7) exit 1 }
+        else if (groups != 8) exit 1
+        exit 0
+      }' ;;
     *.*.*.*)
       oldifs=$IFS; IFS=.
       set -- $1
       IFS=$oldifs
       [ $# -eq 4 ] || return 1
       for o in "$@"; do
-        case "$o" in ''|*[!0-9]*) return 1 ;; esac
+        case "$o" in ''|*[!0-9]*|????*) return 1 ;; esac
         [ "$o" -le 255 ] 2>/dev/null || return 1
       done
       return 0 ;;
@@ -320,7 +364,7 @@ show_status() {
     echo "  (无)"
   fi
   echo ""
-  echo ">>> 各 IP 累计下载流量（按用量从大到小，额度 ${QUOTA_GB}GB）"
+  echo ">>> 各 IP 累计下载流量（按用量从大到小，额度 ${QUOTA_GB}GB；24 小时无流量计数自动清零）"
   ulist="$(list_usage || true)"
   if [ -n "$ulist" ]; then
     echo "$ulist" | {
@@ -476,11 +520,12 @@ do_uninstall() {
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   if command -v crontab >/dev/null 2>&1; then
-    remaining="$(crontab -l 2>/dev/null | grep -v 'ipquota-check.sh' | grep -v '^#' | grep -v '^$' || true)"
+    # 只删 ipquota 行；剩下的（含注释/空行）写回，完全为空才 crontab -r
+    remaining="$(crontab -l 2>/dev/null | grep -v 'ipquota-check.sh' || true)"
     if [ -z "$remaining" ]; then
       crontab -r 2>/dev/null || true
     else
-      (crontab -l 2>/dev/null | grep -v 'ipquota-check.sh' || true) | crontab - 2>/dev/null || true
+      printf '%s\n' "$remaining" | crontab - 2>/dev/null || true
     fi
   fi
   echo "ipquota 已完全卸载并清理残留文件（含日志）。"
@@ -584,7 +629,8 @@ EOF
   chmod +x /usr/local/bin/ipquota-check.sh
 
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    cat > /etc/systemd/system/ipquota.service <<'EOF'
+    NFT_BIN="$(command -v nft)"
+    cat > /etc/systemd/system/ipquota.service <<EOF
 [Unit]
 Description=Per-IP download quota throttle (nftables)
 After=network-online.target
@@ -593,7 +639,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/bin/sh -c 'nft delete table inet ipquota 2>/dev/null; nft -f /usr/local/lib/ipquota/ipquota.nft'
-ExecStop=/usr/sbin/nft delete table inet ipquota
+ExecStop=$NFT_BIN delete table inet ipquota
 RemainAfterExit=yes
 
 [Install]
@@ -637,7 +683,7 @@ ask_pos_int() {
       ASK_RESULT="$2"; return 0
     fi
     if is_pos_int "$ans"; then
-      ASK_RESULT="$ans"; return 0
+      ASK_RESULT=$(norm_pos_int "$ans"); return 0
     fi
     echo "输入无效，请输入正整数，或直接回车用当前值。"
   done
@@ -654,8 +700,8 @@ menu_install() {
 show_menu() {
   while true; do
     echo ""
-    echo "========== 单 IP 下载额度限速 v2.4 =========="
-    echo " 当前：满 ${QUOTA_GB}GB 限速 ${LIMIT_MBPS}Mbps，${BAN_HOURS} 小时后解除"
+    echo "========== 单 IP 下载额度限速 v2.5 =========="
+    echo " 当前：满 ${QUOTA_GB}GB 限速 ${LIMIT_MBPS}Mbps，${BAN_HOURS} 小时后解除（24h无流量计数清零）"
     echo " 网卡：${IFACE:-未识别}    本机主 IP：$(ip_display)"
     echo "--------------------------------------------"
     echo " 1) 安装/更新规则（自己设置额度GB/限速Mbps/时间小时）"
