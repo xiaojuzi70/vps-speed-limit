@@ -1,19 +1,19 @@
 #!/bin/sh
-# 单 IP 下载额度限速 v2（Debian + Alpine 通用，纯 nftables，不碰 tc）
+# 单 IP 下载额度限速 v2.1（Debian + Alpine 通用，纯 nftables，不碰 tc）
 #
 # 原理：自动识别默认网卡和本机主 IP，只统计该网卡回程给客户端 IP 的流量
 #       （ct direction reply，即代理下载方向），单个 IP 累计达到额度 -> 限速
 #       -> 到时自动解除、计数清零、重新累计。限速期间流量不计入下一轮。
 #
 # 用法：
-#   sh ip-quota-throttle.sh                 # 交互菜单（自己设置额度/限速/时间）
-#   sh ip-quota-throttle.sh install         # 按当前/默认参数安装（10GB / 5Mbps / 1小时）
-#   QUOTA_GB=20 LIMIT_MBPS=10 BAN_HOURS=2 sh ip-quota-throttle.sh install
-#   sh ip-quota-throttle.sh status          # 查看状态
-#   sh ip-quota-throttle.sh clear-throttle  # 一键清除限流：解除所有被限速IP，保留累计计数
-#   sh ip-quota-throttle.sh clear-limit     # 一键清除限速：清限速状态+计数，规则继续重新累计
-#   sh ip-quota-throttle.sh clear-timer     # 一键清除时间：立即解除+清零计数，重新计时
-#   sh ip-quota-throttle.sh uninstall       # 完全卸载
+#   sh ip-quota-throttle-v2.1.sh                 # 交互菜单（自己设置额度/限速/时间）
+#   sh ip-quota-throttle-v2.1.sh install         # 按当前/默认参数安装（10GB / 5Mbps / 1小时）
+#   QUOTA_GB=20 LIMIT_MBPS=10 BAN_HOURS=2 sh ip-quota-throttle-v2.1.sh install
+#   sh ip-quota-throttle-v2.1.sh status          # 查看状态
+#   sh ip-quota-throttle-v2.1.sh clear-throttle  # 一键清除限流：解除所有被限速IP，保留累计计数
+#   sh ip-quota-throttle-v2.1.sh clear-limit     # 一键清除限速：清限速状态+计数，规则继续重新累计
+#   sh ip-quota-throttle-v2.1.sh clear-timer     # 一键清除时间：立即解除+清零计数，重新计时
+#   sh ip-quota-throttle-v2.1.sh uninstall       # 完全卸载
 #
 # 注意：只适用于直连节点（Reality / SS 直连等）。CF 隧道节点不能用。
 
@@ -22,6 +22,7 @@ set -e
 CONFIG_DIR=/usr/local/lib/ipquota
 CONFIG_FILE=$CONFIG_DIR/config
 NFT_FILE=$CONFIG_DIR/ipquota.nft
+LOG_FILE=/var/log/ipquota.log
 
 # ---- 读取已保存配置（环境变量优先，其次配置文件，最后默认值）----
 SAVED_QUOTA_GB=""; SAVED_LIMIT_MBPS=""; SAVED_BAN_HOURS=""
@@ -54,6 +55,14 @@ validate_params() {
     echo "错误：QUOTA_GB（GB）、LIMIT_MBPS（Mbps）、BAN_HOURS（小时）必须为正整数"
     exit 1
   fi
+}
+
+require_running() {
+  if ! command -v nft >/dev/null 2>&1 || ! nft list table inet ipquota >/dev/null 2>&1; then
+    echo "提示：ipquota 未运行或未安装，无需清理。"
+    return 1
+  fi
+  return 0
 }
 
 # ---- 自动识别网卡和本机主 IP ----
@@ -100,7 +109,7 @@ show_status() {
   echo "========================================"
   echo ""
   echo ">>> 被限速的 IP（IPv4 / IPv6）"
-  if ! nft list table inet ipquota >/dev/null 2>&1; then
+  if ! command -v nft >/dev/null 2>&1 || ! nft list table inet ipquota >/dev/null 2>&1; then
     echo "  (ipquota 未运行)"
     return 0
   fi
@@ -138,6 +147,7 @@ flush_set() {
 
 # 3 一键清除限流：解除所有被限速 IP，保留累计计数（下满额度还会再限）
 do_clear_throttle() {
+  require_running || return 0
   flush_set throttled4; flush_set throttled6
   flush_set meter4; flush_set meter6
   echo "已清除限流：所有 IP 立即恢复满速，累计计数保留（再下满 ${QUOTA_GB}GB 还会限速）。"
@@ -145,6 +155,7 @@ do_clear_throttle() {
 
 # 4 一键清除限速：清限速状态 + 累计计数，规则继续运行重新累计
 do_clear_limit() {
+  require_running || return 0
   flush_set throttled4; flush_set throttled6
   flush_set meter4; flush_set meter6
   flush_set usage4; flush_set usage6
@@ -152,9 +163,8 @@ do_clear_limit() {
 }
 
 # 5 一键清除时间：清掉限速剩余时间 = 立即解除 + 清零计数重新计时
-#   与 3 的区别：3 只解除、计数不清；与 4 的区别：4 是手动全清，
-#   5 是把「剩余限速时间」清零，被限 IP 立即满速且额度重新计时。
 do_clear_timer() {
+  require_running || return 0
   flush_set throttled4; flush_set throttled6
   flush_set meter4; flush_set meter6
   flush_set usage4; flush_set usage6
@@ -166,7 +176,8 @@ do_uninstall() {
   rm -rf "$CONFIG_DIR"
   rm -f /usr/local/bin/ipquota-check.sh \
         /etc/systemd/system/ipquota.service \
-        /etc/local.d/ipquota.start
+        /etc/local.d/ipquota.start \
+        "$LOG_FILE"
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now ipquota.service >/dev/null 2>&1 || true
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -174,7 +185,7 @@ do_uninstall() {
   if command -v crontab >/dev/null 2>&1; then
     (crontab -l 2>/dev/null | grep -v 'ipquota-check.sh' || true) | crontab - 2>/dev/null || true
   fi
-  echo "ipquota 已完全卸载并清理残留文件。"
+  echo "ipquota 已完全卸载并清理残留文件（含日志）。"
 }
 
 do_install() {
@@ -240,6 +251,7 @@ EOF
 QUOTA_BYTES=$QUOTA_BYTES
 BAN_HOURS=$BAN_HOURS
 LIMIT_MBPS=$LIMIT_MBPS
+LOG_FILE=$LOG_FILE
 check_set() {
   usage_set="\$1"; throttled_set="\$2"
   nft list set inet ipquota "\$usage_set" 2>/dev/null | awk -v RS=',' '
@@ -254,7 +266,7 @@ check_set() {
     if [ "\$bytes" -ge "\$QUOTA_BYTES" ]; then
       nft add element inet ipquota "\$throttled_set" "{ \$ip timeout \${BAN_HOURS}h }" 2>/dev/null
       nft delete element inet ipquota "\$usage_set" "{ \$ip }" 2>/dev/null
-      echo "\$(date '+%F %T') throttle \$ip downloaded=\$bytes bytes, limit \${LIMIT_MBPS}Mbps for \${BAN_HOURS}h" >> /var/log/ipquota.log
+      echo "\$(date '+%F %T') throttle \$ip downloaded=\$bytes bytes, limit \${LIMIT_MBPS}Mbps for \${BAN_HOURS}h" >> "\$LOG_FILE"
     fi
   done
 }
@@ -299,8 +311,12 @@ EOF
   fi
 
   save_config
-  echo "ipquota ON: 网卡 ${IFACE:-不限} / 主 IP ${MAIN_IP:-未知}，单 IP 下满 ${QUOTA_GB}GB -> 限速 ${LIMIT_MBPS}Mbps -> ${BAN_HOURS} 小时后自动解除（IPv4+IPv6）"
-  nft list table inet ipquota | head -n 20 || true
+  echo "========================================"
+  echo " ipquota 安装成功！"
+  echo " 网卡：${IFACE:-不限} / 主 IP：${MAIN_IP:-未知}"
+  echo " 规则：单 IP 下满 ${QUOTA_GB}GB -> 限速 ${LIMIT_MBPS}Mbps -> ${BAN_HOURS} 小时后自动解除（IPv4+IPv6）"
+  echo " 日志：$LOG_FILE"
+  echo "========================================"
 }
 
 # ---- 交互输入：回车用当前值，非法重问 ----
@@ -330,10 +346,10 @@ menu_install() {
 show_menu() {
   while true; do
     echo ""
-    echo "========== 单 IP 下载额度限速 v2 =========="
+    echo "========== 单 IP 下载额度限速 v2.1 =========="
     echo " 当前：满 ${QUOTA_GB}GB 限速 ${LIMIT_MBPS}Mbps，${BAN_HOURS} 小时后解除"
     echo " 网卡：${IFACE:-未识别}    本机主 IP：${MAIN_IP:-未识别}"
-    echo "------------------------------------------"
+    echo "--------------------------------------------"
     echo " 1) 安装/更新规则（自己设置额度GB/限速Mbps/时间小时）"
     echo " 2) 查看状态（谁被限速、各 IP 累计流量）"
     echo " 3) 一键清除限流（解除所有被限速IP，保留累计计数）"
@@ -341,7 +357,7 @@ show_menu() {
     echo " 5) 一键清除时间（限速剩余时间清零，立即解除+清零重新计时）"
     echo " 6) 完全卸载"
     echo " 0) 退出"
-    echo "=========================================="
+    echo "============================================"
     printf "请选择 [0-6]: "
     read -r choice || choice=0
     case "$choice" in
@@ -366,8 +382,8 @@ case "${1:-menu}" in
   clear-timer)    do_clear_timer ;;
   uninstall)      do_uninstall ;;
   *)
-    echo "用法: sh ip-quota-throttle.sh [menu|install|status|clear-throttle|clear-limit|clear-timer|uninstall]"
-    echo "参数: QUOTA_GB=额度GB LIMIT_MBPS=限速Mbps BAN_HOURS=解除小时 sh ip-quota-throttle.sh install"
+    echo "用法: sh ip-quota-throttle-v2.1.sh [menu|install|status|clear-throttle|clear-limit|clear-timer|uninstall]"
+    echo "参数: QUOTA_GB=额度GB LIMIT_MBPS=限速Mbps BAN_HOURS=解除小时 sh ip-quota-throttle-v2.1.sh install"
     exit 1
     ;;
 esac
