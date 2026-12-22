@@ -20,6 +20,9 @@ msg_warn()    { printf "  ${YELLOW}▲${PLAIN} %s\n" "$1"; }
 msg_err()     { printf "  ${RED}✘${PLAIN} %s\n" "$1"; }
 line_sep()    { printf "${GRAY}────────────────────────────────────────${PLAIN}\n"; }
 
+NODES_FILE="/etc/xray/nodes.env"
+CONF_FILE="/etc/xray/config.json"
+
 # ========== 基础检测 ==========
 if [ "$(id -u)" -ne 0 ]; then
     msg_err "请使用 root 用户运行此脚本。"
@@ -78,46 +81,279 @@ pause_back() {
     read -r _
 }
 
-# ========== 输出节点卡片 ==========
+# ========== 节点存储 ==========
+# nodes.env 每行一条: 协议|端口|UUID|WS路径(tcp为空)
+migrate_nodes() {
+    mkdir -p /etc/xray
+    if [ ! -f "$NODES_FILE" ] && [ -f /etc/xray/node.env ]; then
+        # 旧版单节点迁移
+        PORT=""; UUID=""; WS_PATH=""
+        . /etc/xray/node.env
+        if [ -n "$PORT" ] && [ -n "$UUID" ]; then
+            printf 'ws|%s|%s|%s\n' "$PORT" "$UUID" "$WS_PATH" > "$NODES_FILE"
+            msg_info "已把旧版单节点迁移到多节点存储。"
+        fi
+        rm -f /etc/xray/node.env
+    fi
+    [ -f "$NODES_FILE" ] || : > "$NODES_FILE"
+}
+
+node_count() {
+    grep -c . "$NODES_FILE" 2>/dev/null || echo 0
+}
+
+port_in_use() {
+    awk -F'|' -v p="$1" '$2==p{found=1} END{exit !found}' "$NODES_FILE"
+}
+
+# 按 nodes.env 生成 config.json（多 inbounds）
+gen_config() {
+    {
+        printf '{\n  "log": {"loglevel": "warning"},\n  "inbounds": [\n'
+        FIRST=1
+        while IFS='|' read -r PROTO PORT UUID WS_PATH; do
+            [ -z "$PROTO" ] && continue
+            [ "$FIRST" -eq 1 ] || printf ',\n'
+            FIRST=0
+            if [ "$PROTO" = "ws" ]; then
+                printf '    {"port": %s, "protocol": "vless", "settings": {"clients": [{"id": "%s"}], "decryption": "none"}, "streamSettings": {"network": "ws", "wsSettings": {"path": "%s"}}}' "$PORT" "$UUID" "$WS_PATH"
+            else
+                printf '    {"port": %s, "protocol": "vless", "settings": {"clients": [{"id": "%s"}], "decryption": "none"}, "streamSettings": {"network": "tcp"}}' "$PORT" "$UUID"
+            fi
+        done < "$NODES_FILE"
+        printf '\n  ],\n  "outbounds": [{"protocol": "freedom"}]\n}\n'
+    } > "$CONF_FILE"
+}
+
+apply_config() {
+    gen_config
+    if ! /usr/local/bin/xray run -test -c "$CONF_FILE" >/dev/null 2>&1; then
+        msg_err "配置文件校验失败，未重启服务。"
+        return 1
+    fi
+    if [ "$OS" = "alpine" ]; then
+        rc-service xray restart >/dev/null 2>&1
+    else
+        systemctl restart xray
+    fi
+    return 0
+}
+
+# ========== 输入校验 ==========
+ask_port() {
+    while true; do
+        printf "  ${CYAN}▸${PLAIN} 请输入监听端口 ${GRAY}(1-65535)${PLAIN}: "
+        read -r PORT
+        case "$PORT" in
+            ''|*[!0-9]*)
+                msg_warn "请输入纯数字端口。"
+                continue
+                ;;
+        esac
+        PORT=$(printf '%s' "$PORT" | sed 's/^0*//')
+        [ -z "$PORT" ] && PORT=0
+        if [ "${#PORT}" -gt 5 ] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+            msg_warn "端口范围必须在 1 ~ 65535 之间。"
+            continue
+        fi
+        if port_in_use "$PORT"; then
+            msg_warn "端口 ${PORT} 已被已有代理占用，请换一个。"
+            continue
+        fi
+        break
+    done
+}
+
+ask_ws_path() {
+    while true; do
+        printf "  ${CYAN}▸${PLAIN} 请输入 WS 路径 ${GRAY}(回车随机生成，如 /ws)${PLAIN}: "
+        read -r WS_PATH
+        if [ -z "$WS_PATH" ]; then
+            WS_PATH="/$(head -c10 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            msg_info "已随机生成 WS 路径: ${YELLOW}${WS_PATH}${PLAIN}"
+            break
+        fi
+        case "$WS_PATH" in
+            /*)
+                case "$WS_PATH" in
+                    *[!A-Za-z0-9/_-]*)
+                        msg_warn "路径只能包含字母、数字和 -_/，请重新输入。"
+                        continue
+                        ;;
+                esac
+                break
+                ;;
+            *)
+                msg_warn "路径必须以 / 开头，请重新输入。"
+                continue
+                ;;
+        esac
+    done
+}
+
+ask_proto() {
+    while true; do
+        printf "  ${CYAN}▸${PLAIN} 选择协议 ${GRAY}[1] vless-ws  [2] vless-tcp${PLAIN}: "
+        read -r PCHOICE
+        case "$PCHOICE" in
+            1|'') PROTO="ws"; break ;;
+            2) PROTO="tcp"; break ;;
+            *) msg_warn "请输入 1 或 2。" ;;
+        esac
+    done
+}
+
+# 收集一个新代理并写入 nodes.env（不重启，调用方负责 apply）
+collect_node() {
+    ask_proto
+    ask_port
+    if [ "$PROTO" = "ws" ]; then
+        ask_ws_path
+    else
+        WS_PATH=""
+    fi
+    UUID=$(/usr/local/bin/xray uuid)
+    printf '%s|%s|%s|%s\n' "$PROTO" "$PORT" "$UUID" "$WS_PATH" >> "$NODES_FILE"
+    msg_ok "已添加 vless-${PROTO} 代理，端口 ${PORT}，UUID ${UUID}"
+}
+
+# ========== 输出节点列表 ==========
+print_node_links() {
+    # $1=IP_LINK $2=标签后缀
+    if [ "$PROTO" = "ws" ]; then
+        ENCODED_PATH=$(printf '%s' "$WS_PATH" | sed 's|/|%2F|g')
+        printf "  ${GRAY}%s直连版:${PLAIN}\n" "$2"
+        printf "${GREEN}vless://%s@%s:%s?encryption=none&security=none&type=ws&path=%s#VLESS-WS-%s${PLAIN}\n" \
+            "$UUID" "$1" "$PORT" "$ENCODED_PATH" "$PORT"
+    else
+        printf "  ${GRAY}%s直连版:${PLAIN}\n" "$2"
+        printf "${GREEN}vless://%s@%s:%s?encryption=none&security=none&type=tcp#VLESS-TCP-%s${PLAIN}\n" \
+            "$UUID" "$1" "$PORT" "$PORT"
+    fi
+}
+
 show_node_info() {
-    if [ ! -f /etc/xray/node.env ]; then
-        msg_warn "未检测到节点信息，请先安装 VLESS-WS。"
+    migrate_nodes
+    if [ "$(node_count)" -eq 0 ]; then
+        msg_warn "未检测到节点信息，请先安装。"
         return
     fi
-    . /etc/xray/node.env
 
-    SERVER_IP=$(curl -s4m 4 https://api.ipify.org)
-    [ -z "$SERVER_IP" ] && SERVER_IP=$(curl -s6m 4 https://api64.ipify.org)
-    [ -z "$SERVER_IP" ] && SERVER_IP="你的服务器IP"
+    IPV4=$(curl -s4m 4 https://api.ipify.org)
+    IPV6=$(curl -s6m 4 https://api64.ipify.org)
+    case "$IPV6" in *:*) ;; *) IPV6="" ;; esac
+    if [ -z "$IPV6" ]; then
+        IPV6=$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/{sub(/\/.*/,"",$2); print $2; exit}')
+    fi
 
-    case "$SERVER_IP" in
-        *:*) IP_LINK="[${SERVER_IP}]" ;;
-        *)   IP_LINK="${SERVER_IP}" ;;
-    esac
+    while true; do
+        printf "  ${CYAN}▸${PLAIN} 链接显示 ${GRAY}[1] IPv4  [2] IPv6  [3] 都显示（回车默认 IPv4）${PLAIN}: "
+        read -r IPCHOICE
+        case "$IPCHOICE" in
+            1|'') SHOW_V4=1; SHOW_V6=0; break ;;
+            2) SHOW_V4=0; SHOW_V6=1; break ;;
+            3) SHOW_V4=1; SHOW_V6=1; break ;;
+            *) msg_warn "请输入 1、2 或 3。" ;;
+        esac
+    done
 
-    ENCODED_PATH=$(printf '%s' "$WS_PATH" | sed 's|/|%2F|g')
-    SHOW_PATH="${WS_PATH:-（空）}"
+    if [ "$SHOW_V6" -eq 1 ] && [ -z "$IPV6" ]; then
+        msg_warn "本机没有公网 IPv6，不显示 IPv6 链接。"
+        SHOW_V6=0
+        [ "$SHOW_V4" -eq 0 ] && SHOW_V4=1
+    fi
+    if [ "$SHOW_V4" -eq 1 ] && [ -z "$IPV4" ]; then
+        msg_warn "未检测到公网 IPv4。"
+        SHOW_V4=0
+    fi
 
     echo ""
     printf "${CYAN}╭──────────────────────────────────────╮${PLAIN}\n"
-    printf "${CYAN}│${PLAIN}   ${BOLD}${WHITE}VLESS-WS (无 TLS) 节点配置信息${PLAIN}     ${CYAN}│${PLAIN}\n"
+    printf "${CYAN}│${PLAIN}   ${BOLD}${WHITE}VLESS (无 TLS) 节点列表${PLAIN}            ${CYAN}│${PLAIN}\n"
     printf "${CYAN}╰──────────────────────────────────────╯${PLAIN}\n"
-    printf "  ${GRAY}服务器IP :${PLAIN} ${WHITE}%s${PLAIN}\n" "$SERVER_IP"
-    printf "  ${GRAY}监听端口 :${PLAIN} ${GREEN}%s${PLAIN}\n" "$PORT"
-    printf "  ${GRAY}用户UUID :${PLAIN} ${YELLOW}%s${PLAIN}\n" "$UUID"
-    printf "  ${GRAY}传输协议 :${PLAIN} ${CYAN}ws${PLAIN}\n"
-    printf "  ${GRAY}WS 路径  :${PLAIN} ${WHITE}%s${PLAIN}\n" "$SHOW_PATH"
-    printf "  ${GRAY}传输安全 :${PLAIN} ${PURPLE}none (无 TLS)${PLAIN}\n"
-    printf "  ${GRAY}开机自启 :${PLAIN} ${GREEN}已启用${PLAIN}\n"
+    [ "$SHOW_V4" -eq 1 ] && printf "  ${GRAY}IPv4:${PLAIN} ${WHITE}%s${PLAIN}\n" "$IPV4"
+    [ "$SHOW_V6" -eq 1 ] && printf "  ${GRAY}IPv6:${PLAIN} ${WHITE}%s${PLAIN}\n" "$IPV6"
+    printf "  ${GRAY}代理数:${PLAIN} ${GREEN}%s${PLAIN}\n" "$(node_count)"
+
+    IDX=0
+    while IFS='|' read -r PROTO PORT UUID WS_PATH; do
+        [ -z "$PROTO" ] && continue
+        IDX=$((IDX + 1))
+        line_sep
+        if [ "$PROTO" = "ws" ]; then
+            printf "  ${BOLD}${WHITE}[%s] vless-ws${PLAIN}  ${GRAY}端口:${PLAIN} ${GREEN}%s${PLAIN}  ${GRAY}路径:${PLAIN} ${WHITE}%s${PLAIN}\n" "$IDX" "$PORT" "$WS_PATH"
+        else
+            printf "  ${BOLD}${WHITE}[%s] vless-tcp${PLAIN}  ${GRAY}端口:${PLAIN} ${GREEN}%s${PLAIN}\n" "$IDX" "$PORT"
+        fi
+        printf "  ${GRAY}UUID:${PLAIN} ${YELLOW}%s${PLAIN}\n" "$UUID"
+        [ "$SHOW_V4" -eq 1 ] && print_node_links "$IPV4" "IPv4 "
+        [ "$SHOW_V6" -eq 1 ] && print_node_links "[$IPV6]" "IPv6 "
+        if [ "$PROTO" = "ws" ]; then
+            ENCODED_PATH=$(printf '%s' "$WS_PATH" | sed 's|/|%2F|g')
+            printf "  ${GRAY}CloudFront 套域名版（把 你的CFT域名 换成你的域名）:${PLAIN}\n"
+            printf "${GREEN}vless://%s@你的CFT域名:443?encryption=none&security=tls&sni=你的CFT域名&type=ws&host=你的CFT域名&path=%s#VLESS-WS-CFT-%s${PLAIN}\n" \
+                "$UUID" "$ENCODED_PATH" "$PORT"
+        fi
+    done < "$NODES_FILE"
     line_sep
-    printf "  ${BOLD}${CYAN}节点导入链接 (可直接复制):${PLAIN}\n\n"
-    printf "  ${GRAY}直连版:${PLAIN}\n"
-    printf "${GREEN}vless://%s@%s:%s?encryption=none&security=none&type=ws&path=%s#VLESS-WS${PLAIN}\n" \
-        "$UUID" "$IP_LINK" "$PORT" "$ENCODED_PATH"
-    printf "  ${GRAY}CloudFront 套域名版（把 你的CFT域名 换成你的域名）:${PLAIN}\n"
-    printf "${GREEN}vless://%s@你的CFT域名:443?encryption=none&security=tls&sni=你的CFT域名&type=ws&host=你的CFT域名&path=%s#VLESS-WS-CFT${PLAIN}\n" \
-        "$UUID" "$ENCODED_PATH"
-    line_sep
+}
+
+# ========== 添加 / 删除代理 ==========
+add_node() {
+    echo ""
+    if [ ! -x /usr/local/bin/xray ]; then
+        msg_warn "Xray 尚未安装，请先选 1 安装。"
+        return
+    fi
+    migrate_nodes
+    collect_node
+    if apply_config; then
+        msg_ok "服务已重启，新代理生效。"
+        show_node_info
+    else
+        # 回滚刚添加的一行
+        sed -i '$d' "$NODES_FILE"
+        gen_config
+    fi
+}
+
+delete_node() {
+    echo ""
+    migrate_nodes
+    COUNT=$(node_count)
+    if [ "$COUNT" -eq 0 ]; then
+        msg_warn "没有可删除的代理。"
+        return
+    fi
+    IDX=0
+    while IFS='|' read -r PROTO PORT UUID WS_PATH; do
+        [ -z "$PROTO" ] && continue
+        IDX=$((IDX + 1))
+        printf "  ${WHITE}[%s]${PLAIN} vless-%s  端口 %s  %s\n" "$IDX" "$PROTO" "$PORT" "$WS_PATH"
+    done < "$NODES_FILE"
+    printf "  ${CYAN}▸${PLAIN} 输入要删除的编号 ${GRAY}(1-%s，回车取消)${PLAIN}: " "$COUNT"
+    read -r DEL
+    case "$DEL" in
+        ''|*[!0-9]*)
+            msg_info "已取消删除。"
+            return
+            ;;
+    esac
+    DEL=$(printf '%s' "$DEL" | sed 's/^0*//')
+    [ -z "$DEL" ] && DEL=0
+    if [ "${#DEL}" -gt 5 ] || [ "$DEL" -lt 1 ] || [ "$DEL" -gt "$COUNT" ]; then
+        msg_warn "编号超出范围，已取消。"
+        return
+    fi
+    if [ "$COUNT" -eq 1 ]; then
+        msg_warn "只剩最后一个代理，删掉服务将无入站；如需清空请用卸载。"
+        return
+    fi
+    sed -i "${DEL}d" "$NODES_FILE"
+    if apply_config; then
+        msg_ok "已删除编号 ${DEL} 的代理，服务已重启。"
+        show_node_info
+    fi
 }
 
 # ========== 安装流程 ==========
@@ -160,97 +396,25 @@ install_xray() {
     msg_ok "Xray 核心安装完成"
 
     printf "${BOLD}${CYAN}[3/4]${PLAIN} 配置节点参数...\n"
-    UUID=$(/usr/local/bin/xray uuid)
-    msg_info "已自动生成 UUID: ${YELLOW}${UUID}${PLAIN}"
-
-    while true; do
-        printf "  ${CYAN}▸${PLAIN} 请输入监听端口 ${GRAY}(1-65535)${PLAIN}: "
-        read -r PORT
-        case "$PORT" in
-            ''|*[!0-9]*)
-                msg_warn "请输入纯数字端口。"
-                continue
-                ;;
-        esac
-        # 去前导零（08080→8080），全零归一为 0
-        PORT=$(printf '%s' "$PORT" | sed 's/^0*//')
-        [ -z "$PORT" ] && PORT=0
-        if [ "${#PORT}" -gt 5 ]; then
-            msg_warn "端口范围必须在 1 ~ 65535 之间。"
-            continue
-        fi
-        if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
-            msg_warn "端口范围必须在 1 ~ 65535 之间。"
-            continue
-        fi
-        break
-    done
-
-    while true; do
-        printf "  ${CYAN}▸${PLAIN} 请输入 WS 路径 ${GRAY}(回车随机生成，如 /ws)${PLAIN}: "
-        read -r WS_PATH
-        if [ -z "$WS_PATH" ]; then
-            WS_PATH="/$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-            msg_info "已随机生成 WS 路径: ${YELLOW}${WS_PATH}${PLAIN}"
-            break
-        fi
-        case "$WS_PATH" in
-            /*)
-                case "$WS_PATH" in
-                    *[!A-Za-z0-9/_-]*)
-                        msg_warn "路径只能包含字母、数字和 -_/，请重新输入。"
-                        continue
-                        ;;
-                esac
-                break
+    migrate_nodes
+    if [ "$(node_count)" -gt 0 ]; then
+        printf "  ${CYAN}▸${PLAIN} 已有 %s 个代理，保留它们吗？ ${GRAY}[Y/n]${PLAIN}: " "$(node_count)"
+        read -r KEEP
+        case "$KEEP" in
+            n|N)
+                : > "$NODES_FILE"
+                collect_node
                 ;;
             *)
-                msg_warn "路径必须以 / 开头，请重新输入。"
-                continue
+                msg_info "保留现有代理。"
                 ;;
         esac
-    done
+    else
+        collect_node
+    fi
 
-    cat << CONF > /etc/xray/config.json
-{
-  "log": {
-    "loglevel": "warning"
-  },
-  "inbounds": [
-    {
-      "port": ${PORT},
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          {
-            "id": "${UUID}"
-          }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "ws",
-        "wsSettings": {
-          "path": "${WS_PATH}"
-        }
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "protocol": "freedom"
-    }
-  ]
-}
-CONF
-
-    cat << ENV > /etc/xray/node.env
-PORT="${PORT}"
-UUID="${UUID}"
-WS_PATH="${WS_PATH}"
-ENV
-
-    if ! /usr/local/bin/xray run -test -c /etc/xray/config.json >/dev/null 2>&1; then
+    gen_config
+    if ! /usr/local/bin/xray run -test -c "$CONF_FILE" >/dev/null 2>&1; then
         msg_err "配置文件语法校验失败，请检查输入内容。"
         return 1
     fi
@@ -261,7 +425,7 @@ ENV
         cat << 'SVC' > /etc/init.d/xray
 #!/sbin/openrc-run
 name="xray"
-description="Xray VLESS-WS Service"
+description="Xray VLESS Service"
 command="/usr/local/bin/xray"
 command_args="run -c /etc/xray/config.json"
 command_background=true
@@ -393,37 +557,42 @@ uninstall_xray() {
 show_menu() {
     detect_os
     detect_arch
+    migrate_nodes
     while true; do
         command -v clear >/dev/null 2>&1 && clear
         STATUS=$(get_status_badge)
 
         printf "${CYAN}╭──────────────────────────────────────╮${PLAIN}\n"
-        printf "${CYAN}│${PLAIN}    ${BOLD}${WHITE}VLESS-WS (无 TLS) 管理面板${PLAIN}        ${CYAN}│${PLAIN}\n"
+        printf "${CYAN}│${PLAIN}    ${BOLD}${WHITE}VLESS (无 TLS) 管理面板${PLAIN}            ${CYAN}│${PLAIN}\n"
         printf "${CYAN}╰──────────────────────────────────────╯${PLAIN}\n"
-        printf "  ${GRAY}系统:${PLAIN} %-15s ${GRAY}架构:${PLAIN} %s\n" "$OS_NAME" "$ARCH"
+        printf "  ${GRAY}系统:${PLAIN} %-15s ${GRAY}架构:${PLAIN} %s  ${GRAY}代理数:${PLAIN} %s\n" "$OS_NAME" "$ARCH" "$(node_count)"
         printf "  ${GRAY}状态:${PLAIN} %s\n" "$STATUS"
         line_sep
-        printf "  ${GREEN}1.${PLAIN} 安装 / 重装 VLESS-WS\n"
-        printf "  ${CYAN}2.${PLAIN} 查看节点信息与导入链接\n"
-        printf "  ${BLUE}3.${PLAIN} 启动 / 重启服务\n"
-        printf "  ${YELLOW}4.${PLAIN} 停止服务\n"
-        printf "  ${PURPLE}5.${PLAIN} 查看服务运行日志/状态\n"
-        printf "  ${RED}6.${PLAIN} 一键彻底卸载\n"
+        printf "  ${GREEN}1.${PLAIN} 安装 / 重装\n"
+        printf "  ${GREEN}2.${PLAIN} 添加代理（vless-ws / vless-tcp）\n"
+        printf "  ${CYAN}3.${PLAIN} 查看节点列表与导入链接\n"
+        printf "  ${YELLOW}4.${PLAIN} 删除单个代理\n"
+        printf "  ${BLUE}5.${PLAIN} 启动 / 重启服务\n"
+        printf "  ${YELLOW}6.${PLAIN} 停止服务\n"
+        printf "  ${PURPLE}7.${PLAIN} 查看服务运行日志/状态\n"
+        printf "  ${RED}8.${PLAIN} 一键彻底卸载\n"
         line_sep
         printf "  ${GRAY}0. 退出脚本${PLAIN}\n"
         echo ""
-        printf "  ${BOLD}${CYAN}请选择 [0-6]:${PLAIN} "
+        printf "  ${BOLD}${CYAN}请选择 [0-8]:${PLAIN} "
         read -r CHOICE
 
         case "$CHOICE" in
             1) install_xray ; pause_back ;;
-            2) show_node_info ; pause_back ;;
-            3) restart_xray ; pause_back ;;
-            4) stop_xray ; pause_back ;;
-            5) check_status ; pause_back ;;
-            6) uninstall_xray ; pause_back ;;
+            2) add_node ; pause_back ;;
+            3) show_node_info ; pause_back ;;
+            4) delete_node ; pause_back ;;
+            5) restart_xray ; pause_back ;;
+            6) stop_xray ; pause_back ;;
+            7) check_status ; pause_back ;;
+            8) uninstall_xray ; pause_back ;;
             0) echo "" ; exit 0 ;;
-            *) msg_warn "输入无效，请输入 0-6。" ; sleep 1 ;;
+            *) msg_warn "输入无效，请输入 0-8。" ; sleep 1 ;;
         esac
     done
 }
