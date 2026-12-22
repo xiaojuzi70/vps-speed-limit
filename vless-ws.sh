@@ -20,7 +20,7 @@ msg_warn()    { printf "  ${YELLOW}▲${PLAIN} %s\n" "$1"; }
 msg_err()     { printf "  ${RED}✘${PLAIN} %s\n" "$1"; }
 line_sep()    { printf "${GRAY}────────────────────────────────────────${PLAIN}\n"; }
 
-VERSION="2026.12.23.2"
+VERSION="2026.12.23.3"
 NODES_FILE="/etc/xray/nodes.env"
 CONF_FILE="/etc/xray/config.json"
 
@@ -597,9 +597,9 @@ update_script() {
     echo ""
     msg_info "当前版本 ${VERSION}，正在下载最新版..."
     TMP_NEW="/tmp/vless-new.sh"
-    if ! curl -fsSL -m 30 "https://go.177780.xyz/vless" -o "$TMP_NEW" 2>/dev/null; then
+    if ! curl -fsSL -m 30 "https://go.177780.xyz/vless?t=$(date +%s)" -o "$TMP_NEW" 2>/dev/null; then
         msg_warn "短链下载失败，改用 GitHub 原始链接..."
-        if ! curl -fsSL -m 30 "https://raw.githubusercontent.com/xiaojuzi70/vps-speed-limit/main/vless-ws.sh" -o "$TMP_NEW" 2>/dev/null; then
+        if ! curl -fsSL -m 30 "https://raw.githubusercontent.com/xiaojuzi70/vps-speed-limit/main/vless-ws.sh?t=$(date +%s)" -o "$TMP_NEW" 2>/dev/null; then
             msg_err "下载失败，保留旧版（${VERSION}）。"
             rm -f "$TMP_NEW"
             return 1
