@@ -20,7 +20,7 @@ msg_warn()    { printf "  ${YELLOW}▲${PLAIN} %s\n" "$1"; }
 msg_err()     { printf "  ${RED}✘${PLAIN} %s\n" "$1"; }
 line_sep()    { printf "${GRAY}────────────────────────────────────────${PLAIN}\n"; }
 
-VERSION="2026.12.23.1"
+VERSION="2026.12.23.2"
 NODES_FILE="/etc/xray/nodes.env"
 CONF_FILE="/etc/xray/config.json"
 
@@ -489,6 +489,7 @@ SVC
 Description=Xray Service
 Documentation=https://github.com/xtls
 After=network.target nss-lookup.target
+StartLimitIntervalSec=0
 
 [Service]
 User=root
