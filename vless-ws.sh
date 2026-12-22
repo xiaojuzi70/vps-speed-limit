@@ -20,6 +20,7 @@ msg_warn()    { printf "  ${YELLOW}▲${PLAIN} %s\n" "$1"; }
 msg_err()     { printf "  ${RED}✘${PLAIN} %s\n" "$1"; }
 line_sep()    { printf "${GRAY}────────────────────────────────────────${PLAIN}\n"; }
 
+VERSION="2026.12.23.1"
 NODES_FILE="/etc/xray/nodes.env"
 CONF_FILE="/etc/xray/config.json"
 
@@ -30,14 +31,20 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 detect_os() {
+    # 自动识别具体发行版：读 /etc/os-release 的 PRETTY_NAME
+    OS_NAME=""
+    if [ -f /etc/os-release ]; then
+        OS_NAME=$(sed -n 's/^PRETTY_NAME="\(.*\)"$/\1/p' /etc/os-release | head -1)
+        [ -z "$OS_NAME" ] && OS_NAME=$(sed -n 's/^PRETTY_NAME=\(.*\)$/\1/p' /etc/os-release | head -1)
+    fi
     if [ -f /etc/alpine-release ]; then
         OS="alpine"
-        OS_NAME="Alpine Linux"
+        [ -z "$OS_NAME" ] && OS_NAME="Alpine Linux v$(cat /etc/alpine-release)"
     elif [ -f /etc/debian_version ]; then
         OS="debian"
-        OS_NAME="Debian / Ubuntu"
+        [ -z "$OS_NAME" ] && OS_NAME="Debian GNU/Linux $(cat /etc/debian_version)"
     else
-        msg_err "仅支持 Debian 和 Alpine Linux 系统。"
+        msg_err "仅支持 Debian / Ubuntu 和 Alpine Linux 系统。"
         exit 1
     fi
 }
@@ -99,7 +106,7 @@ migrate_nodes() {
 }
 
 node_count() {
-    grep -c . "$NODES_FILE" 2>/dev/null || echo 0
+    awk 'END{print NR+0}' "$NODES_FILE" 2>/dev/null || echo 0
 }
 
 port_in_use() {
@@ -234,18 +241,45 @@ print_node_links() {
 
 show_node_info() {
     migrate_nodes
-    if [ "$(node_count)" -eq 0 ]; then
+    COUNT=$(node_count)
+    if [ "$COUNT" -eq 0 ]; then
         msg_warn "未检测到节点信息，请先安装。"
         return
     fi
 
-    IPV4=$(curl -s4m 4 https://api.ipify.org)
-    IPV6=$(curl -s6m 4 https://api64.ipify.org)
-    case "$IPV6" in *:*) ;; *) IPV6="" ;; esac
-    if [ -z "$IPV6" ]; then
-        IPV6=$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/{sub(/\/.*/,"",$2); print $2; exit}')
-    fi
+    # 先列出全部代理，让用户选编号（回车=全部）
+    echo ""
+    printf "  ${GRAY}代理列表:${PLAIN}\n"
+    IDX=0
+    while IFS='|' read -r PROTO PORT UUID WS_PATH; do
+        [ -z "$PROTO" ] && continue
+        IDX=$((IDX + 1))
+        printf "  ${WHITE}[%s]${PLAIN} vless-%s  端口 %s  %s\n" "$IDX" "$PROTO" "$PORT" "$WS_PATH"
+    done < "$NODES_FILE"
 
+    while true; do
+        printf "  ${CYAN}▸${PLAIN} 输入要查看的编号 ${GRAY}(1-%s，回车全部显示)${PLAIN}: " "$COUNT"
+        read -r SEL
+        if [ -z "$SEL" ]; then
+            SEL=0
+            break
+        fi
+        case "$SEL" in
+            *[!0-9]*)
+                msg_warn "请输入数字编号，或回车全部显示。"
+                continue
+                ;;
+        esac
+        SEL=$(printf '%s' "$SEL" | sed 's/^0*//')
+        [ -z "$SEL" ] && SEL=0
+        if [ "${#SEL}" -gt 5 ] || [ "$SEL" -lt 1 ] || [ "$SEL" -gt "$COUNT" ]; then
+            msg_warn "编号超出范围（1-%s），请重新输入。" "$COUNT"
+            continue
+        fi
+        break
+    done
+
+    # 再选 IP 版本
     while true; do
         printf "  ${CYAN}▸${PLAIN} 链接显示 ${GRAY}[1] IPv4  [2] IPv6  [3] 都显示（回车默认 IPv4）${PLAIN}: "
         read -r IPCHOICE
@@ -256,6 +290,13 @@ show_node_info() {
             *) msg_warn "请输入 1、2 或 3。" ;;
         esac
     done
+
+    IPV4=$(curl -s4m 4 https://api.ipify.org)
+    IPV6=$(curl -s6m 4 https://api64.ipify.org)
+    case "$IPV6" in *:*) ;; *) IPV6="" ;; esac
+    if [ -z "$IPV6" ]; then
+        IPV6=$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/{sub(/\/.*/,"",$2); print $2; exit}')
+    fi
 
     if [ "$SHOW_V6" -eq 1 ] && [ -z "$IPV6" ]; then
         msg_warn "本机没有公网 IPv6，不显示 IPv6 链接。"
@@ -273,12 +314,15 @@ show_node_info() {
     printf "${CYAN}╰──────────────────────────────────────╯${PLAIN}\n"
     [ "$SHOW_V4" -eq 1 ] && printf "  ${GRAY}IPv4:${PLAIN} ${WHITE}%s${PLAIN}\n" "$IPV4"
     [ "$SHOW_V6" -eq 1 ] && printf "  ${GRAY}IPv6:${PLAIN} ${WHITE}%s${PLAIN}\n" "$IPV6"
-    printf "  ${GRAY}代理数:${PLAIN} ${GREEN}%s${PLAIN}\n" "$(node_count)"
+    printf "  ${GRAY}代理数:${PLAIN} ${GREEN}%s${PLAIN}\n" "$COUNT"
 
     IDX=0
     while IFS='|' read -r PROTO PORT UUID WS_PATH; do
         [ -z "$PROTO" ] && continue
         IDX=$((IDX + 1))
+        if [ "$SEL" -ne 0 ] && [ "$IDX" -ne "$SEL" ]; then
+            continue
+        fi
         line_sep
         if [ "$PROTO" = "ws" ]; then
             printf "  ${BOLD}${WHITE}[%s] vless-ws${PLAIN}  ${GRAY}端口:${PLAIN} ${GREEN}%s${PLAIN}  ${GRAY}路径:${PLAIN} ${WHITE}%s${PLAIN}\n" "$IDX" "$PORT" "$WS_PATH"
@@ -288,12 +332,6 @@ show_node_info() {
         printf "  ${GRAY}UUID:${PLAIN} ${YELLOW}%s${PLAIN}\n" "$UUID"
         [ "$SHOW_V4" -eq 1 ] && print_node_links "$IPV4" "IPv4 "
         [ "$SHOW_V6" -eq 1 ] && print_node_links "[$IPV6]" "IPv6 "
-        if [ "$PROTO" = "ws" ]; then
-            ENCODED_PATH=$(printf '%s' "$WS_PATH" | sed 's|/|%2F|g')
-            printf "  ${GRAY}CloudFront 套域名版（把 你的CFT域名 换成你的域名）:${PLAIN}\n"
-            printf "${GREEN}vless://%s@你的CFT域名:443?encryption=none&security=tls&sni=你的CFT域名&type=ws&host=你的CFT域名&path=%s#VLESS-WS-CFT-%s${PLAIN}\n" \
-                "$UUID" "$ENCODED_PATH" "$PORT"
-        fi
     done < "$NODES_FILE"
     line_sep
 }
@@ -553,6 +591,40 @@ uninstall_xray() {
     msg_ok "卸载完成！程序、配置、开机自启与快捷命令已全部清除。"
 }
 
+# ========== 更新脚本 ==========
+update_script() {
+    echo ""
+    msg_info "当前版本 ${VERSION}，正在下载最新版..."
+    TMP_NEW="/tmp/vless-new.sh"
+    if ! curl -fsSL -m 30 "https://go.177780.xyz/vless" -o "$TMP_NEW" 2>/dev/null; then
+        msg_warn "短链下载失败，改用 GitHub 原始链接..."
+        if ! curl -fsSL -m 30 "https://raw.githubusercontent.com/xiaojuzi70/vps-speed-limit/main/vless-ws.sh" -o "$TMP_NEW" 2>/dev/null; then
+            msg_err "下载失败，保留旧版（${VERSION}）。"
+            rm -f "$TMP_NEW"
+            return 1
+        fi
+    fi
+    if [ "$(head -1 "$TMP_NEW")" != "#!/bin/sh" ] || ! sh -n "$TMP_NEW" 2>/dev/null; then
+        msg_err "新版校验不过（首行或语法有问题），保留旧版（${VERSION}）。"
+        rm -f "$TMP_NEW"
+        return 1
+    fi
+    NEW_VER=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$TMP_NEW" | head -1)
+    cp -f "$TMP_NEW" /usr/local/bin/vless && chmod +x /usr/local/bin/vless
+    # 当前运行的脚本文件也覆盖（管道运行时 $0 不是文件则跳过）
+    case "$0" in
+        */*)
+            if [ -f "$0" ] && [ "$0" != "/usr/local/bin/vless" ]; then
+                cp -f "$TMP_NEW" "$0" 2>/dev/null && chmod +x "$0" 2>/dev/null
+            fi
+            ;;
+    esac
+    rm -f "$TMP_NEW"
+    msg_ok "已更新到 ${NEW_VER:-最新版}，正在重新打开菜单..."
+    sleep 1
+    exec sh /usr/local/bin/vless
+}
+
 # ========== 主菜单 ==========
 show_menu() {
     detect_os
@@ -566,7 +638,7 @@ show_menu() {
         printf "${CYAN}│${PLAIN}    ${BOLD}${WHITE}VLESS (无 TLS) 管理面板${PLAIN}            ${CYAN}│${PLAIN}\n"
         printf "${CYAN}╰──────────────────────────────────────╯${PLAIN}\n"
         printf "  ${GRAY}系统:${PLAIN} %-15s ${GRAY}架构:${PLAIN} %s  ${GRAY}代理数:${PLAIN} %s\n" "$OS_NAME" "$ARCH" "$(node_count)"
-        printf "  ${GRAY}状态:${PLAIN} %s\n" "$STATUS"
+        printf "  ${GRAY}状态:${PLAIN} %s  ${GRAY}脚本版本:${PLAIN} %s\n" "$STATUS" "$VERSION"
         line_sep
         printf "  ${GREEN}1.${PLAIN} 安装 / 重装\n"
         printf "  ${GREEN}2.${PLAIN} 添加代理（vless-ws / vless-tcp）\n"
@@ -576,10 +648,11 @@ show_menu() {
         printf "  ${YELLOW}6.${PLAIN} 停止服务\n"
         printf "  ${PURPLE}7.${PLAIN} 查看服务运行日志/状态\n"
         printf "  ${RED}8.${PLAIN} 一键彻底卸载\n"
+        printf "  ${CYAN}9.${PLAIN} 更新脚本到最新版\n"
         line_sep
         printf "  ${GRAY}0. 退出脚本${PLAIN}\n"
         echo ""
-        printf "  ${BOLD}${CYAN}请选择 [0-8]:${PLAIN} "
+        printf "  ${BOLD}${CYAN}请选择 [0-9]:${PLAIN} "
         read -r CHOICE
 
         case "$CHOICE" in
@@ -591,8 +664,9 @@ show_menu() {
             6) stop_xray ; pause_back ;;
             7) check_status ; pause_back ;;
             8) uninstall_xray ; pause_back ;;
+            9) update_script ;;
             0) echo "" ; exit 0 ;;
-            *) msg_warn "输入无效，请输入 0-8。" ; sleep 1 ;;
+            *) msg_warn "输入无效，请输入 0-9。" ; sleep 1 ;;
         esac
     done
 }
